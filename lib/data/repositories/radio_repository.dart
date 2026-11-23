@@ -9,6 +9,8 @@ import '../models/radio_country.dart';
 import '../radio_browser.dart';
 import '../radio_player.dart';
 import '../storage.dart';
+import '../github_playlist.dart';
+import '../models/stream_candidate.dart';
 
 abstract class RadioRepository {
   Future<void> initialize();
@@ -45,9 +47,11 @@ class RadioRepositoryImpl
     RadioBrowserService? browserService,
     AudioPlayerService? audioService,
     StorageService? storage,
+    GithubPlaylist? playlistService,
   }) : _browserService = browserService ?? RadioBrowserService(),
        _audioService = audioService ?? AudioPlayerService(),
-       _storage = storage ?? StorageService();
+       _storage = storage ?? StorageService(),
+       _playlists = playlistService;
 
   final RadioBrowserService _browserService;
   final AudioPlayerService _audioService;
@@ -55,6 +59,12 @@ class RadioRepositoryImpl
   Future<void> _cacheWrites = Future.value();
   CancelToken? _searchToken;
   CancelToken? _catalogToken;
+  CancelToken? _playlistToken;
+  GithubPlaylist? _playlists;
+  int _countryGeneration = 0;
+  bool _disposed = false;
+  final Map<String, List<PlaylistEntry>> _playlistEntries = {};
+  final Map<String, RadioStation> _knownStations = {};
   String _countryCode = 'RU';
   @override
   bool catalogFromCache = false;
@@ -66,6 +76,113 @@ class RadioRepositoryImpl
     _countryCode = code;
     _catalogToken?.cancel();
     cancelSearch();
+    _playlistToken?.cancel();
+    _knownStations.clear();
+    final generation = ++_countryGeneration;
+    final token = CancelToken();
+    _playlistToken = token;
+    unawaited(_loadPlaylist(code, generation, token));
+  }
+
+  Future<void> _loadPlaylist(
+    String code,
+    int generation,
+    CancelToken token,
+  ) async {
+    try {
+      final service = _playlists ??= GithubPlaylist(
+        dio: _browserService.dio,
+        storage: _storage,
+      );
+      final entries = await service.load(code, cancelToken: token);
+      if (_disposed || token.isCancelled || generation != _countryGeneration) {
+        return;
+      }
+      _playlistEntries.remove(code);
+      _playlistEntries[code] = entries;
+      while (_playlistEntries.length > 4) {
+        _playlistEntries.remove(_playlistEntries.keys.first);
+      }
+      final ids = entries
+          .map((entry) => entry.stationId)
+          .whereType<String>()
+          .toSet();
+      List<String> unresolved = [];
+      try {
+        unresolved = await _storage.loadUnresolvedFavoriteIds();
+      } catch (_) {}
+      final ordered = <String>{...unresolved.where(ids.contains), ...ids};
+      var lookups = 0;
+      for (final id in ordered) {
+        if (_knownStations.containsKey(id)) continue;
+        if (lookups++ >= 5 ||
+            _disposed ||
+            token.isCancelled ||
+            generation != _countryGeneration) {
+          break;
+        }
+        try {
+          final station = await _browserService.getStationById(
+            id,
+            cancelToken: token,
+          );
+          if (_disposed ||
+              token.isCancelled ||
+              generation != _countryGeneration) {
+            return;
+          }
+          if (station != null &&
+              (station.countrycode.isEmpty ||
+                  station.countrycode.toUpperCase() == code)) {
+            _knownStations[id] = station;
+          }
+        } catch (_) {}
+      }
+    } catch (error) {
+      developer.log(
+        'Playlist unavailable',
+        name: 'radio.catalog',
+        error: error.runtimeType,
+      );
+    }
+  }
+
+  List<StreamCandidate> candidatesForStation(RadioStation station) {
+    final code = station.countrycode.isEmpty
+        ? _countryCode
+        : station.countrycode.toUpperCase();
+    final entries = _playlistEntries[code] ?? const <PlaylistEntry>[];
+    final result = <StreamCandidate>[];
+    final seen = <String>{};
+    for (final entry in entries) {
+      final matchedId = entry.stationId == station.stationuuid.toLowerCase();
+      final sameUrl =
+          entry.stationId == null &&
+          _normalizedUrl(entry.url) == _normalizedUrl(station.url) &&
+          _knownStations.values
+                  .where(
+                    (other) =>
+                        _normalizedUrl(other.url) ==
+                        _normalizedUrl(station.url),
+                  )
+                  .length ==
+              1;
+      if ((matchedId || sameUrl) && seen.add(_normalizedUrl(entry.url))) {
+        result.add(StreamCandidate(url: entry.url, source: 'github'));
+      }
+    }
+    if (seen.add(_normalizedUrl(station.url))) {
+      result.add(StreamCandidate(url: station.url, source: 'radio_browser'));
+    }
+    return result;
+  }
+
+  String _normalizedUrl(String value) {
+    final uri = Uri.tryParse(value);
+    if (uri == null) return value;
+    return uri
+        .replace(scheme: uri.scheme.toLowerCase(), host: uri.host.toLowerCase())
+        .toString();
   }
 
   @override
@@ -85,6 +202,41 @@ class RadioRepositoryImpl
   @override
   Future<void> initialize() async {
     await _audioService.initialize();
+    unawaited(_loadFavoritePlaylistCaches());
+  }
+
+  Future<void> _loadFavoritePlaylistCaches() async {
+    try {
+      final favorites = await _storage.loadFavoriteStations();
+      final service = _playlists ??= GithubPlaylist(
+        dio: _browserService.dio,
+        storage: _storage,
+      );
+      final countries = favorites
+          .map((station) => station.countrycode.toUpperCase())
+          .where((code) => RegExp(r'^[A-Z]{2}$').hasMatch(code))
+          .toSet();
+      for (final code in countries.take(4)) {
+        if (_disposed) return;
+        final cache = await service.readCache(code);
+        if (_disposed) return;
+        if (cache != null && !_playlistEntries.containsKey(code)) {
+          if (_playlistEntries.length >= 4) break;
+          _playlistEntries[code] = cache.entries;
+          for (final station in favorites.where(
+            (station) => station.countrycode.toUpperCase() == code,
+          )) {
+            _knownStations.putIfAbsent(station.stationuuid, () => station);
+          }
+        }
+      }
+    } catch (error) {
+      developer.log(
+        'Favorite playlist cache unavailable',
+        name: 'radio.catalog',
+        error: error.runtimeType,
+      );
+    }
   }
 
   @override
@@ -104,6 +256,11 @@ class RadioRepositoryImpl
                 station.countrycode.toUpperCase() == code,
           )
           .toList();
+      if (!token.isCancelled && code == _countryCode) {
+        for (final station in result) {
+          _knownStations[station.stationuuid] = station;
+        }
+      }
       if (!token.isCancelled) catalogFromCache = false;
       _saveCache('catalog', 'catalog_$code', result, token);
       return result;
@@ -155,6 +312,11 @@ class RadioRepositoryImpl
         limit: 50,
         cancelToken: token,
       );
+      if (!token.isCancelled && code == _countryCode) {
+        for (final station in stations) {
+          _knownStations[station.stationuuid] = station;
+        }
+      }
       if (!token.isCancelled) searchFromCache = false;
       _saveCache('search', key, stations, token);
       return stations;
@@ -281,6 +443,8 @@ class RadioRepositoryImpl
 
   @override
   void dispose() {
+    _disposed = true;
+    _playlistToken?.cancel();
     _catalogToken?.cancel();
     cancelSearch();
     unawaited(

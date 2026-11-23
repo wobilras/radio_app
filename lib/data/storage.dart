@@ -9,6 +9,79 @@ class StorageService {
   static const _legacyKey = 'favorite_stations';
   static const _favoritesKey = 'favorite_stations_v2';
 
+  Future<DateTime?> loadMissingPlaylistUntil(String code) async {
+    final prefs = await SharedPreferences.getInstance();
+    final timestamp = prefs.getInt('github_playlist_missing_$code');
+    return timestamp == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(timestamp);
+  }
+
+  Future<void> saveMissingPlaylistUntil(String code, DateTime until) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(
+      'github_playlist_missing_$code',
+      until.millisecondsSinceEpoch,
+    );
+  }
+
+  Future<void> clearMissingPlaylist(String code) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('github_playlist_missing_$code');
+  }
+
+  Future<({String data, DateTime updated})?> loadPlaylistCache(
+    String code,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('github_playlist_$code');
+    if (raw == null) return null;
+    try {
+      final value = jsonDecode(raw);
+      if (value is! Map ||
+          value['version'] != 1 ||
+          value['data'] is! String ||
+          value['updated'] is! int) {
+        return null;
+      }
+      final index = prefs.getStringList('github_playlist_index') ?? <String>[];
+      final key = 'github_playlist_$code';
+      index.remove(key);
+      index.insert(0, key);
+      try {
+        await prefs.setStringList('github_playlist_index', index);
+      } catch (_) {}
+      return (
+        data: value['data'] as String,
+        updated: DateTime.fromMillisecondsSinceEpoch(value['updated'] as int),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> savePlaylistCache(String code, String data) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'github_playlist_$code';
+    final index = prefs.getStringList('github_playlist_index') ?? <String>[];
+    if (!await prefs.setString(
+      key,
+      jsonEncode({
+        'version': 1,
+        'updated': DateTime.now().millisecondsSinceEpoch,
+        'data': data,
+      }),
+    )) {
+      return;
+    }
+    index.remove(key);
+    index.insert(0, key);
+    while (index.length > 4) {
+      await prefs.remove(index.removeLast());
+    }
+    await prefs.setStringList('github_playlist_index', index);
+  }
+
   Future<String?> loadCountryCode() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString('catalog_country_code');

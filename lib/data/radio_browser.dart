@@ -30,6 +30,7 @@ class RadioBrowserService {
     Uri.https('at1.api.radio-browser.info'),
   ];
   final Dio _dio;
+  Dio get dio => _dio;
   final bool _ownsDio;
   final StorageService _storage;
   final bool _customMirrors;
@@ -324,8 +325,15 @@ class RadioBrowserService {
     return countries.values.toList()..sort((a, b) => a.name.compareTo(b.name));
   }
 
-  Future<RadioStation?> getStationById(String id) async {
-    final stations = await _stations(['json', 'stations', 'byuuid', id], {});
+  Future<RadioStation?> getStationById(
+    String id, {
+    CancelToken? cancelToken,
+  }) async {
+    final stations = await _stations(
+      ['json', 'stations', 'byuuid', id],
+      {},
+      cancelToken: cancelToken,
+    );
     for (final station in stations) {
       if (station.stationuuid == id) return station;
     }
