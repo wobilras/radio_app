@@ -107,6 +107,10 @@ class RadioProvider extends ChangeNotifier {
     final query = _searchController.text.trim();
     if (_searchQuery == query) return;
 
+    final repository = _repository;
+    if (repository is CancelableSearch) {
+      (repository as CancelableSearch).cancelSearch();
+    }
     _searchDebounceTimer?.cancel();
     final request = ++_searchRequest;
     _searchQuery = query;

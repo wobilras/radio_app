@@ -1,11 +1,38 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:radio_app/data/radio_browser.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _Adapter implements HttpClientAdapter {
+  _Adapter(this.client);
+  final http.Client client;
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? stream,
+    Future<void>? cancelFuture,
+  ) async {
+    final request = http.Request(options.method, options.uri);
+    final response = await client.send(request);
+    return ResponseBody.fromBytes(
+      await response.stream.toBytes(),
+      response.statusCode,
+    );
+  }
+
+  @override
+  void close({bool force = false}) => client.close();
+}
+
+Dio makeDio(http.Client client) => Dio()..httpClientAdapter = _Adapter(client);
 
 void main() {
   final mirrors = [
@@ -19,12 +46,14 @@ void main() {
       final requests = <Uri>[];
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        client: MockClient((request) async {
-          requests.add(request.url);
-          return request.url.host == mirrors.first.host
-              ? http.Response('', 503)
-              : http.Response('[]', 200);
-        }),
+        dio: makeDio(
+          MockClient((request) async {
+            requests.add(request.url);
+            return request.url.host == mirrors.first.host
+                ? http.Response('', 503)
+                : http.Response('[]', 200);
+          }),
+        ),
       );
       addTearDown(browser.dispose);
       await browser.searchStations(name: 'jazz & blues');
@@ -45,21 +74,23 @@ void main() {
       var status = 400;
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        client: MockClient((_) async {
-          calls++;
-          return http.Response('', status);
-        }),
+        dio: makeDio(
+          MockClient((_) async {
+            calls++;
+            return http.Response('', status);
+          }),
+        ),
       );
       addTearDown(browser.dispose);
       await expectLater(
         browser.getPopularStations(),
-        throwsA(isA<http.ClientException>()),
+        throwsA(isA<DioException>()),
       );
       expect(calls, 1);
       status = 503;
       await expectLater(
         browser.getPopularStations(),
-        throwsA(isA<http.ClientException>()),
+        throwsA(isA<DioException>()),
       );
       expect(calls, 3);
     },
@@ -70,10 +101,12 @@ void main() {
     final browser = RadioBrowserService(
       mirrors: mirrors,
       attemptTimeout: const Duration(milliseconds: 10),
-      client: MockClient((_) async {
-        if (++calls == 1) return Completer<http.Response>().future;
-        return http.Response('[]', 200);
-      }),
+      dio: makeDio(
+        MockClient((_) async {
+          if (++calls == 1) return Completer<http.Response>().future;
+          return http.Response('[]', 200);
+        }),
+      ),
     );
     addTearDown(browser.dispose);
     expect(await browser.getPopularStations(), isEmpty);
@@ -92,17 +125,19 @@ void main() {
       };
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        client: MockClient(
-          (_) async => http.Response.bytes(
-            utf8.encode(
-              jsonEncode([
-                42,
-                {...entry, 'stationuuid': ''},
-                entry,
-                entry,
-              ]),
+        dio: makeDio(
+          MockClient(
+            (_) async => http.Response.bytes(
+              utf8.encode(
+                jsonEncode([
+                  42,
+                  {...entry, 'stationuuid': ''},
+                  entry,
+                  entry,
+                ]),
+              ),
+              200,
             ),
-            200,
           ),
         ),
       );
@@ -120,10 +155,12 @@ void main() {
       var requests = 0;
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        client: MockClient((_) async {
-          requests++;
-          return http.Response('{}', 200);
-        }),
+        dio: makeDio(
+          MockClient((_) async {
+            requests++;
+            return http.Response('{}', 200);
+          }),
+        ),
       );
       addTearDown(browser.dispose);
       await expectLater(browser.getPopularStations(), throwsFormatException);
@@ -137,14 +174,16 @@ void main() {
       var requests = 0;
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        client: MockClient((request) async {
-          requests++;
-          if (request.url.host == mirrors.first.host ||
-              request.url.pathSegments.contains('url')) {
-            throw const HandshakeException('test TLS failure');
-          }
-          return http.Response('[]', 200);
-        }),
+        dio: makeDio(
+          MockClient((request) async {
+            requests++;
+            if (request.url.host == mirrors.first.host ||
+                request.url.pathSegments.contains('url')) {
+              throw const HandshakeException('test TLS failure');
+            }
+            return http.Response('[]', 200);
+          }),
+        ),
       );
       addTearDown(browser.dispose);
       expect(await browser.getPopularStations(), isEmpty);
@@ -152,4 +191,121 @@ void main() {
       expect(requests, 3);
     },
   );
+  test('cancels an in-flight search without trying another mirror', () async {
+    final started = Completer<void>();
+    var calls = 0;
+    final browser = RadioBrowserService(
+      mirrors: mirrors,
+      dio: makeDio(
+        MockClient((_) async {
+          calls++;
+          started.complete();
+          return Completer<http.Response>().future;
+        }),
+      ),
+    );
+    addTearDown(browser.dispose);
+    final token = CancelToken();
+    final search = browser.searchStations(name: 'radio', cancelToken: token);
+    final result = expectLater(
+      search,
+      throwsA(
+        isA<DioException>().having(
+          (e) => e.type,
+          'type',
+          DioExceptionType.cancel,
+        ),
+      ),
+    );
+    await started.future;
+    token.cancel();
+    await result;
+    expect(calls, 1);
+  });
+
+  test(
+    'discovery caches valid radio browser hosts and ignores invalid hosts',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final browser = RadioBrowserService(
+        dio: makeDio(
+          MockClient((request) async {
+            expect(request.url.path, '/json/servers');
+            return http.Response(
+              jsonEncode([
+                {'name': 'new.api.radio-browser.info'},
+                {'name': 'evil.example'},
+                {'name': 'good.api.radio-browser.info:443'},
+              ]),
+              200,
+            );
+          }),
+        ),
+      );
+      addTearDown(browser.dispose);
+      await browser.refreshServers();
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getStringList('radio_browser_mirrors'), [
+        'new.api.radio-browser.info',
+      ]);
+      expect(prefs.getInt('radio_browser_mirrors_updated'), isNotNull);
+    },
+  );
+  test('cached last working mirror is used before defaults', () async {
+    SharedPreferences.setMockInitialValues({
+      'radio_browser_last_mirror': 'saved.api.radio-browser.info',
+      'radio_browser_mirrors_updated': DateTime.now().millisecondsSinceEpoch,
+    });
+    final hosts = <String>[];
+    final browser = RadioBrowserService(
+      dio: makeDio(
+        MockClient((request) async {
+          hosts.add(request.url.host);
+          return http.Response('[]', 200);
+        }),
+      ),
+    );
+    addTearDown(browser.dispose);
+    await browser.getPopularStations();
+    expect(hosts, ['saved.api.radio-browser.info']);
+  });
+
+  test('HTTP 429 with Retry-After avoids the limited mirror', () async {
+    var calls = 0;
+    final adapter = _RateLimitAdapter();
+    final browser = RadioBrowserService(
+      mirrors: mirrors,
+      dio: Dio()..httpClientAdapter = adapter,
+    );
+    addTearDown(browser.dispose);
+    await browser.getPopularStations();
+    await browser.getPopularStations();
+    calls = adapter.hosts.where((host) => host == mirrors.first.host).length;
+    expect(calls, 1);
+  });
+}
+
+class _RateLimitAdapter implements HttpClientAdapter {
+  final hosts = <String>[];
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? stream,
+    Future<void>? cancelFuture,
+  ) async {
+    hosts.add(options.uri.host);
+    if (hosts.length == 1) {
+      return ResponseBody.fromString(
+        '',
+        429,
+        headers: {
+          'retry-after': ['60'],
+        },
+      );
+    }
+    return ResponseBody.fromString('[]', 200);
+  }
+
+  @override
+  void close({bool force = false}) {}
 }

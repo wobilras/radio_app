@@ -1,74 +1,271 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:http/http.dart' as http;
 
 import 'models/radio_station.dart';
+import 'storage.dart';
 
 class RadioBrowserService {
   RadioBrowserService({
-    http.Client? client,
+    Dio? dio,
+    StorageService? storage,
     List<Uri>? mirrors,
     this.attemptTimeout = const Duration(seconds: 3),
-  }) : _client = client ?? http.Client(),
-       _mirrors = List.of(mirrors ?? _defaultMirrors);
+  }) : _dio = dio ?? Dio(),
+       _ownsDio = dio == null,
+       _storage = storage ?? StorageService(),
+       _customMirrors = mirrors != null,
+       _mirrors = List.of(mirrors ?? _defaultMirrors) {
+    _dio.options.connectTimeout = attemptTimeout;
+  }
 
   static final _defaultMirrors = [
     Uri.https('de1.api.radio-browser.info'),
+    Uri.https('fi1.api.radio-browser.info'),
     Uri.https('nl1.api.radio-browser.info'),
     Uri.https('at1.api.radio-browser.info'),
   ];
-
-  final http.Client _client;
+  final Dio _dio;
+  final bool _ownsDio;
+  final StorageService _storage;
+  final bool _customMirrors;
   final List<Uri> _mirrors;
   final Duration attemptTimeout;
+  final Set<CancelToken> _requests = {};
+  final Map<String, DateTime> _rateLimits = {};
+  Future<void>? _initializing;
+  Future<void>? _discovery;
+  Future<void> _lastMirrorWrite = Future.value();
+  bool _disposed = false;
 
-  Future<http.Response> _request(
+  Uri? _validMirror(String host) {
+    final normalized = host.toLowerCase();
+    if (!RegExp(r'^[a-z0-9-]+\.api\.radio-browser\.info$')
+        .hasMatch(normalized)) {
+      return null;
+    }
+    return Uri.https(normalized);
+  }
+
+  Future<void> _initialize() => _initializing ??= _loadMirrors();
+
+  Future<void> _loadMirrors() async {
+    if (_customMirrors) return;
+    try {
+      final cache = await _storage.loadRadioBrowserMirrors();
+      for (final host in cache.mirrors.reversed) {
+        final mirror = _validMirror(host);
+        if (mirror != null) {
+          _mirrors.remove(mirror);
+          _mirrors.insert(0, mirror);
+        }
+      }
+      final last = cache.last == null ? null : _validMirror(cache.last!);
+      if (last != null) {
+        _mirrors.remove(last);
+        _mirrors.insert(0, last);
+      }
+      if (cache.updated == null ||
+          DateTime.now().difference(cache.updated!) >
+              const Duration(hours: 24)) {
+        unawaited(refreshServers());
+      }
+    } catch (error) {
+      developer.log(
+        'Mirror cache unavailable',
+        name: 'radio.catalog',
+        error: error.runtimeType,
+      );
+      if (!_disposed) unawaited(refreshServers());
+    }
+  }
+
+  Future<Response<String>> _get(Uri uri, CancelToken token) {
+    return _dio
+        .getUri<String>(
+          uri,
+          cancelToken: token,
+          options: Options(
+            responseType: ResponseType.plain,
+            sendTimeout: attemptTimeout,
+            receiveTimeout: attemptTimeout,
+            headers: {
+              'Accept': 'application/json',
+              if (!kIsWeb) 'User-Agent': 'RadioApp/1.0',
+            },
+          ),
+        )
+        .timeout(
+          attemptTimeout,
+          onTimeout: () {
+            token.cancel('Timeout');
+            throw TimeoutException('Radio Browser request timed out');
+          },
+        );
+  }
+
+  Future<String> _request(
     List<String> path, {
     Map<String, String>? query,
     int maxAttempts = 3,
+    CancelToken? cancelToken,
+    void Function(String)? validate,
   }) async {
-    Object? lastFailure;
-    for (final mirror in _mirrors.take(maxAttempts).toList()) {
-      final uri = mirror.replace(pathSegments: path, queryParameters: query);
-      final http.Response response;
-      try {
-        response = await _client
-            .get(
-              uri,
-              headers: {
-                'Accept': 'application/json',
-                if (!kIsWeb) 'User-Agent': 'RadioApp/1.0',
-              },
-            )
-            .timeout(attemptTimeout);
-      } on Exception catch (error) {
-        lastFailure = error;
-        continue;
+    await _initialize();
+    Object? failure;
+    var attempted = 0;
+    final visited = <Uri>{};
+    var refreshed = false;
+    while (attempted < maxAttempts) {
+      if (_disposed || (cancelToken?.isCancelled ?? false)) {
+        throw DioException(
+          requestOptions: RequestOptions(),
+          type: DioExceptionType.cancel,
+        );
       }
-      final status = response.statusCode;
-      if (status == 200) {
+      final now = DateTime.now();
+      final candidates = _mirrors.where(
+        (mirror) =>
+            !visited.contains(mirror) &&
+            !(_rateLimits[mirror.host]?.isAfter(now) ?? false),
+      );
+      if (candidates.isEmpty) {
+        if (!refreshed && !_customMirrors && maxAttempts > 1) {
+          refreshed = true;
+          await refreshServers();
+          continue;
+        }
+        break;
+      }
+      final mirror = candidates.first;
+      visited.add(mirror);
+      attempted++;
+      final token = CancelToken();
+      _requests.add(token);
+      if (cancelToken != null) {
+        cancelToken.whenCancel.then((_) {
+          if (_requests.contains(token) && !token.isCancelled) token.cancel();
+        });
+      }
+      try {
+        final response = await _get(
+          mirror.replace(pathSegments: path, queryParameters: query),
+          token,
+        );
+        validate?.call(response.data ?? '');
         _mirrors.remove(mirror);
         _mirrors.insert(0, mirror);
-        return response;
+        if (!_customMirrors && !_disposed) {
+          _lastMirrorWrite = _lastMirrorWrite.then((_) => _saveLast(mirror));
+        }
+        return response.data ?? '';
+      } on DioException catch (error) {
+        if (_disposed || (cancelToken?.isCancelled ?? false)) rethrow;
+        final status = error.response?.statusCode;
+        if (status != null && status < 500 && status != 408 && status != 429) {
+          rethrow;
+        }
+        if (status == 429) {
+          final retryAt = _retryAfter(
+            error.response?.headers.value('retry-after'),
+          );
+          if (retryAt != null) {
+            _rateLimits[mirror.host] = retryAt;
+          }
+        }
+        failure = error;
+      } on TimeoutException catch (error) {
+        failure = error;
+      } finally {
+        _requests.remove(token);
       }
-      final failure = http.ClientException(
-        'Radio Browser returned HTTP $status',
-      );
-      if (status < 500 && status != 408 && status != 429) throw failure;
-      lastFailure = failure;
+      _mirrors.remove(mirror);
+      _mirrors.add(mirror);
     }
-    throw http.ClientException(
-      'Radio Browser mirrors unavailable: $lastFailure',
+    if (!_customMirrors && maxAttempts > 1 && !_disposed) {
+      unawaited(refreshServers());
+    }
+    developer.log(
+      'Radio Browser mirrors unavailable',
+      name: 'radio.catalog',
+      error: failure.runtimeType,
     );
+    throw DioException(
+      requestOptions: RequestOptions(),
+      type: DioExceptionType.connectionError,
+      error: failure,
+    );
+  }
+
+  DateTime? _retryAfter(String? value) {
+    if (value == null) return null;
+    final seconds = int.tryParse(value.trim());
+    if (seconds != null) {
+      return DateTime.now().add(Duration(seconds: seconds.clamp(0, 86400)));
+    }
+    final match = RegExp(
+      r'^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$',
+    ).firstMatch(value);
+    if (match == null) return null;
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final month = months.indexOf(match[2]!);
+    if (month < 0) return null;
+    final date = DateTime.utc(
+      int.parse(match[3]!),
+      month + 1,
+      int.parse(match[1]!),
+      int.parse(match[4]!),
+      int.parse(match[5]!),
+      int.parse(match[6]!),
+    );
+    return date.isAfter(DateTime.now().toUtc()) ? date : null;
+  }
+
+  Future<void> _saveLast(Uri mirror) async {
+    try {
+      await _storage.saveRadioBrowserLastMirror(mirror.host);
+    } catch (error) {
+      developer.log(
+        'Mirror cache write failed',
+        name: 'radio.catalog',
+        error: error.runtimeType,
+      );
+    }
   }
 
   Future<List<RadioStation>> _stations(
     List<String> path,
-    Map<String, String> query,
-  ) async {
-    final response = await _request(path, query: query);
-    final records = jsonDecode(utf8.decode(response.bodyBytes));
+    Map<String, String> query, {
+    CancelToken? cancelToken,
+  }) async {
+    late List<RadioStation> stations;
+    await _request(
+      path,
+      query: query,
+      cancelToken: cancelToken,
+      validate: (body) => stations = _parseStations(body),
+    );
+    return stations;
+  }
+
+  List<RadioStation> _parseStations(String body) {
+    final records = jsonDecode(body);
     if (records is! List) {
       throw const FormatException('Expected a station list');
     }
@@ -78,7 +275,7 @@ class RadioBrowserService {
         final station = RadioStation.fromJson(record);
         stations.putIfAbsent(station.stationuuid, () => station);
       } on FormatException {
-        // Keep the remaining stations when an individual record is invalid.
+        continue;
       }
     }
     if (records.isNotEmpty && stations.isEmpty) {
@@ -87,14 +284,21 @@ class RadioBrowserService {
     return stations.values.toList();
   }
 
-  Future<List<RadioStation>> getPopularStations({int limit = 50}) =>
-      _stations(['json', 'stations', 'topvote'], {'limit': '$limit'});
+  Future<List<RadioStation>> getPopularStations({
+    int limit = 50,
+    CancelToken? cancelToken,
+  }) => _stations(
+    ['json', 'stations', 'topvote'],
+    {'limit': '$limit'},
+    cancelToken: cancelToken,
+  );
 
   Future<List<RadioStation>> searchStations({
     String? name,
     String? country,
     String? tag,
     int limit = 50,
+    CancelToken? cancelToken,
   }) => _stations(
     ['json', 'stations', 'search'],
     {
@@ -103,19 +307,75 @@ class RadioBrowserService {
       if (country != null && country.isNotEmpty) 'country': country,
       if (tag != null && tag.isNotEmpty) 'tag': tag,
     },
+    cancelToken: cancelToken,
   );
 
   Future<void> registerStationClick(String stationUuid) async {
     try {
-      await _request(['json', 'url', stationUuid], maxAttempts: 1);
-    } on http.ClientException {
-      // Playback succeeds independently of catalog analytics.
+      await _request(
+        ['json', 'url', stationUuid],
+        maxAttempts: 1,
+        validate: jsonDecode,
+      );
+    } on Exception {
+      // Playback is independent of analytics.
     }
   }
 
-  Future<void> refreshServers() async {
-    if (_mirrors.length > 1) _mirrors.add(_mirrors.removeAt(0));
+  Future<void> refreshServers() {
+    if (_customMirrors || _disposed) return Future.value();
+    return _discovery ??= _discover().whenComplete(() => _discovery = null);
   }
 
-  void dispose() => _client.close();
+  Future<void> _discover() async {
+    final sources = [
+      Uri.https('all.api.radio-browser.info'),
+      ..._mirrors.take(1),
+    ];
+    for (final source in sources) {
+      if (_disposed) return;
+      final token = CancelToken();
+      _requests.add(token);
+      try {
+        final response = await _get(
+          source.replace(path: '/json/servers'),
+          token,
+        );
+        final data = jsonDecode(response.data ?? '');
+        if (data is! List) continue;
+        final discovered = <Uri>{};
+        for (final entry in data) {
+          if (entry is Map && entry['name'] is String) {
+            final mirror = _validMirror(entry['name'] as String);
+            if (mirror != null) discovered.add(mirror);
+          }
+        }
+        if (discovered.isEmpty || _disposed) continue;
+        for (final mirror in discovered) {
+          if (!_mirrors.contains(mirror)) _mirrors.add(mirror);
+        }
+        await _storage.saveRadioBrowserMirrors(
+          discovered.map((e) => e.host).toList(),
+          DateTime.now(),
+        );
+        return;
+      } catch (error) {
+        developer.log(
+          'Mirror discovery failed',
+          name: 'radio.catalog',
+          error: error.runtimeType,
+        );
+      } finally {
+        _requests.remove(token);
+      }
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    for (final token in _requests.toList()) {
+      token.cancel();
+    }
+    if (_ownsDio) _dio.close(force: true);
+  }
 }

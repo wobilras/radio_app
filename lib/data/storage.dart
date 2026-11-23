@@ -8,6 +8,37 @@ class StorageService {
   static const _legacyKey = 'favorite_stations';
   static const _favoritesKey = 'favorite_stations_v2';
 
+  Future<({List<String> mirrors, String? last, DateTime? updated})>
+  loadRadioBrowserMirrors() async {
+    final prefs = await SharedPreferences.getInstance();
+    final timestamp = prefs.getInt('radio_browser_mirrors_updated');
+    return (
+      mirrors: prefs.getStringList('radio_browser_mirrors') ?? [],
+      last: prefs.getString('radio_browser_last_mirror'),
+      updated: timestamp == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(timestamp),
+    );
+  }
+
+  Future<void> saveRadioBrowserLastMirror(String host) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('radio_browser_last_mirror', host);
+  }
+
+  Future<void> saveRadioBrowserMirrors(
+    List<String> hosts,
+    DateTime updated,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (await prefs.setStringList('radio_browser_mirrors', hosts)) {
+      await prefs.setInt(
+        'radio_browser_mirrors_updated',
+        updated.millisecondsSinceEpoch,
+      );
+    }
+  }
+
   Future<List<RadioStation>> loadFavoriteStations() async {
     final prefs = await SharedPreferences.getInstance();
     return (await _read(prefs)).values.whereType<RadioStation>().toList();

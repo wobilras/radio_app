@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 
-import 'package:http/http.dart' as http;
+import 'package:dio/dio.dart';
 
 import '../models/radio_station.dart';
 import '../radio_browser.dart';
@@ -21,7 +21,11 @@ abstract class RadioRepository {
   String? get currentStationId;
 }
 
-class RadioRepositoryImpl implements RadioRepository {
+abstract class CancelableSearch {
+  void cancelSearch();
+}
+
+class RadioRepositoryImpl implements RadioRepository, CancelableSearch {
   RadioRepositoryImpl({
     RadioBrowserService? browserService,
     AudioPlayerService? audioService,
@@ -30,6 +34,7 @@ class RadioRepositoryImpl implements RadioRepository {
 
   final RadioBrowserService _browserService;
   final AudioPlayerService _audioService;
+  CancelToken? _searchToken;
 
   @override
   Stream<String?> get currentStationStream =>
@@ -47,7 +52,12 @@ class RadioRepositoryImpl implements RadioRepository {
   Future<List<RadioStation>> getRadioStations() async {
     try {
       return await _browserService.getPopularStations(limit: 100);
-    } on http.ClientException catch (error) {
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel) rethrow;
+      final status = error.response?.statusCode;
+      if (status != null && status < 500 && status != 408 && status != 429) {
+        rethrow;
+      }
       developer.log(
         'Using fallback stations',
         name: 'radio.catalog',
@@ -58,8 +68,22 @@ class RadioRepositoryImpl implements RadioRepository {
   }
 
   @override
-  Future<List<RadioStation>> searchStations(String query) =>
-      _browserService.searchStations(name: query, limit: 50);
+  Future<List<RadioStation>> searchStations(String query) {
+    cancelSearch();
+    final token = CancelToken();
+    _searchToken = token;
+    return _browserService.searchStations(
+      name: query,
+      limit: 50,
+      cancelToken: token,
+    );
+  }
+
+  @override
+  void cancelSearch() {
+    _searchToken?.cancel();
+    _searchToken = null;
+  }
 
   @override
   Future<void> playStation(RadioStation station) async {
@@ -133,6 +157,7 @@ class RadioRepositoryImpl implements RadioRepository {
 
   @override
   void dispose() {
+    cancelSearch();
     unawaited(
       _audioService.dispose().catchError((Object error) {
         developer.log(

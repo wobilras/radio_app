@@ -15,10 +15,11 @@ dependencies:
   provider: ^6.1.5
   audioplayers: ^6.4.0
   shared_preferences: ^2.5.3
-  http: ^1.4.0
+  dio: ^5.11.1
 
 
 dev_dependencies:
+  http: ^1.4.0
   flutter_test:
     sdk: flutter
 
