@@ -7,6 +7,8 @@ class MainAppBar extends StatefulWidget implements PreferredSizeWidget {
   final ValueChanged<TabType> onTabChanged;
   final TextEditingController searchController;
   final VoidCallback? onSearchClear;
+  final String countryCode;
+  final VoidCallback? onCountryPressed;
 
   const MainAppBar({
     super.key,
@@ -14,6 +16,8 @@ class MainAppBar extends StatefulWidget implements PreferredSizeWidget {
     required this.onTabChanged,
     required this.searchController,
     this.onSearchClear,
+    this.countryCode = 'RU',
+    this.onCountryPressed,
   });
 
   @override
@@ -55,63 +59,87 @@ class _MainAppBarState extends State<MainAppBar> {
           padding: const EdgeInsets.all(16.0),
           child: Column(
             children: [
-              Container(
-                height: 48,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(24.0),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.1),
-                      spreadRadius: 1,
-                      blurRadius: 4,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-                child: Listener(
-                  onPointerDown: (_) {
-                    if (widget.currentTab == TabType.stations) {
-                      _searchFocus.requestFocus();
-                    }
-                  },
-                  child: ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: widget.searchController,
-                    builder: (context, value, _) => TextField(
-                      controller: widget.searchController,
-                      focusNode: _searchFocus,
-                      enabled: widget.currentTab == TabType.stations,
-                      decoration: InputDecoration(
-                        hintText: 'Поиск радиостанций...',
-                        hintStyle: TextStyle(
-                          color: Colors.grey[500],
-                          fontSize: 16,
-                        ),
-                        prefixIcon: Icon(
-                          Icons.search,
-                          color: Colors.grey[600],
-                          size: 24,
-                        ),
-                        suffixIcon: value.text.isNotEmpty
-                            ? IconButton(
-                                icon: Icon(
-                                  Icons.clear,
-                                  color: Colors.grey[600],
-                                  size: 20,
-                                ),
-                                onPressed: widget.onSearchClear,
-                              )
-                            : null,
-                        border: InputBorder.none,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
+              Row(
+                children: [
+                  Expanded(
+                    child: Container(
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(24.0),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.1),
+                            spreadRadius: 1,
+                            blurRadius: 4,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: Listener(
+                        onPointerDown: (_) {
+                          if (widget.currentTab == TabType.stations) {
+                            _searchFocus.requestFocus();
+                          }
+                        },
+                        child: ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: widget.searchController,
+                          builder: (context, value, _) => TextField(
+                            controller: widget.searchController,
+                            focusNode: _searchFocus,
+                            enabled: widget.currentTab == TabType.stations,
+                            decoration: InputDecoration(
+                              hintText: 'Поиск радиостанций...',
+                              hintStyle: TextStyle(
+                                color: Colors.grey[500],
+                                fontSize: 16,
+                              ),
+                              prefixIcon: Icon(
+                                Icons.search,
+                                color: Colors.grey[600],
+                                size: 24,
+                              ),
+                              suffixIcon: value.text.isNotEmpty
+                                  ? IconButton(
+                                      icon: Icon(
+                                        Icons.clear,
+                                        color: Colors.grey[600],
+                                        size: 20,
+                                      ),
+                                      onPressed: widget.onSearchClear,
+                                    )
+                                  : null,
+                              border: InputBorder.none,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                            ),
+                            style: TextStyle(
+                              fontSize: 16,
+                              color: Colors.grey[800],
+                            ),
+                          ),
                         ),
                       ),
-                      style: TextStyle(fontSize: 16, color: Colors.grey[800]),
                     ),
                   ),
-                ),
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    height: 48,
+                    child: TextButton(
+                      onPressed: widget.onCountryPressed,
+                      style: TextButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        foregroundColor: Colors.blue[700],
+                      ),
+                      child: Text(
+                        widget.countryCode.toLowerCase(),
+                        semanticsLabel: 'Страна ${widget.countryCode}',
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 16),
               // Вкладки

@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'models/radio_station.dart';
+import 'models/radio_country.dart';
 import 'storage.dart';
 
 class RadioBrowserService {
@@ -293,9 +294,48 @@ class RadioBrowserService {
     cancelToken: cancelToken,
   );
 
+  Future<List<RadioStation>> getStationsByCountry(
+    String code, {
+    CancelToken? cancelToken,
+  }) => _stations(
+    ['json', 'stations', 'bycountrycodeexact', code],
+    {'limit': '100', 'order': 'votes', 'reverse': 'true'},
+    cancelToken: cancelToken,
+  );
+
+  Future<List<RadioCountry>> getCountries() async {
+    final body = await _request(['json', 'countries']);
+    final data = jsonDecode(body);
+    if (data is! List) throw const FormatException('Expected a country list');
+    final countries = <String, RadioCountry>{};
+    for (final entry in data.whereType<Map<String, dynamic>>()) {
+      final rawCode = entry['iso_3166_1'];
+      final code = RadioCountry.normalizeCode(
+        rawCode is String ? rawCode : null,
+      );
+      final name = entry['name'];
+      if (code != null && name is String && name.trim().isNotEmpty) {
+        countries.putIfAbsent(
+          code,
+          () => RadioCountry(code: code, name: name.trim()),
+        );
+      }
+    }
+    return countries.values.toList()..sort((a, b) => a.name.compareTo(b.name));
+  }
+
+  Future<RadioStation?> getStationById(String id) async {
+    final stations = await _stations(['json', 'stations', 'byuuid', id], {});
+    for (final station in stations) {
+      if (station.stationuuid == id) return station;
+    }
+    return null;
+  }
+
   Future<List<RadioStation>> searchStations({
     String? name,
     String? country,
+    String? countryCode,
     String? tag,
     int limit = 50,
     CancelToken? cancelToken,
@@ -305,6 +345,8 @@ class RadioBrowserService {
       'limit': '$limit',
       if (name != null && name.isNotEmpty) 'name': name,
       if (country != null && country.isNotEmpty) 'country': country,
+      if (countryCode != null && countryCode.isNotEmpty)
+        'countrycode': countryCode,
       if (tag != null && tag.isNotEmpty) 'tag': tag,
     },
     cancelToken: cancelToken,

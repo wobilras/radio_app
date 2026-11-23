@@ -5,6 +5,7 @@ import '../../providers/radio_provider.dart';
 import '../widgets/app_bar.dart';
 import '../widgets/radio_station_tile.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/country_picker.dart';
 
 class MainScreen extends StatelessWidget {
   const MainScreen({super.key});
@@ -26,6 +27,7 @@ class MainScreen extends StatelessWidget {
     final currentTab = context.select(
       (RadioProvider provider) => provider.currentTab,
     );
+    final country = context.select((RadioProvider value) => value.countryCode);
     return Scaffold(
       extendBody: true,
       bottomNavigationBar: const MiniPlayer(),
@@ -40,6 +42,15 @@ class MainScreen extends StatelessWidget {
           onTabChanged: provider.setCurrentTab,
           searchController: provider.searchController,
           onSearchClear: provider.clearSearch,
+          countryCode: country,
+          onCountryPressed: () async {
+            final code = await showDialog<String>(
+              context: context,
+              builder: (_) =>
+                  CountryPicker(current: country, load: provider.loadCountries),
+            );
+            if (code != null) await provider.selectCountry(code);
+          },
         ),
       ),
       body: Consumer<RadioProvider>(
@@ -58,6 +69,20 @@ class MainScreen extends StatelessWidget {
       child: CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
+          if (provider.showingCachedStations)
+            SliverToBoxAdapter(
+              child: _StatusMessage(
+                message: 'Показаны сохранённые станции.',
+                onRetry: provider.reloadActive,
+              ),
+            ),
+          if (provider.countryError != null)
+            SliverToBoxAdapter(
+              child: _StatusMessage(
+                message: provider.countryError!,
+                onRetry: () => provider.selectCountry(provider.countryCode),
+              ),
+            ),
           if (catalogError != null || provider.hasFallbackStations)
             SliverToBoxAdapter(
               child: _StatusMessage(

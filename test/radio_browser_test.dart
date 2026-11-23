@@ -283,6 +283,29 @@ void main() {
     calls = adapter.hosts.where((host) => host == mirrors.first.host).length;
     expect(calls, 1);
   });
+  test('country catalog and search use the selected ISO code', () async {
+    final requests = <Uri>[];
+    final browser = RadioBrowserService(
+      mirrors: mirrors,
+      dio: makeDio(
+        MockClient((request) async {
+          requests.add(request.url);
+          return http.Response('[]', 200);
+        }),
+      ),
+    );
+    addTearDown(browser.dispose);
+    await browser.getStationsByCountry('DE');
+    await browser.searchStations(name: 'jazz', countryCode: 'DE');
+    expect(requests.first.path, '/json/stations/bycountrycodeexact/DE');
+    expect(requests.first.queryParameters, {
+      'limit': '100',
+      'order': 'votes',
+      'reverse': 'true',
+    });
+    expect(requests.last.queryParameters['countrycode'], 'DE');
+    expect(requests.last.queryParameters['name'], 'jazz');
+  });
 }
 
 class _RateLimitAdapter implements HttpClientAdapter {

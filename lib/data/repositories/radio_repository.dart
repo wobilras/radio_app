@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:developer' as developer;
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
 
 import '../models/radio_station.dart';
+import '../models/radio_country.dart';
 import '../radio_browser.dart';
 import '../radio_player.dart';
+import '../storage.dart';
 
 abstract class RadioRepository {
   Future<void> initialize();
@@ -25,16 +28,52 @@ abstract class CancelableSearch {
   void cancelSearch();
 }
 
-class RadioRepositoryImpl implements RadioRepository, CancelableSearch {
+abstract class CountryCatalog {
+  void setCountryCode(String code);
+  Future<List<RadioCountry>> getCountries();
+  Future<RadioStation?> getStationById(String id);
+}
+
+abstract class CacheStatus {
+  bool get catalogFromCache;
+  bool get searchFromCache;
+}
+
+class RadioRepositoryImpl
+    implements RadioRepository, CancelableSearch, CountryCatalog, CacheStatus {
   RadioRepositoryImpl({
     RadioBrowserService? browserService,
     AudioPlayerService? audioService,
+    StorageService? storage,
   }) : _browserService = browserService ?? RadioBrowserService(),
-       _audioService = audioService ?? AudioPlayerService();
+       _audioService = audioService ?? AudioPlayerService(),
+       _storage = storage ?? StorageService();
 
   final RadioBrowserService _browserService;
   final AudioPlayerService _audioService;
+  final StorageService _storage;
+  Future<void> _cacheWrites = Future.value();
   CancelToken? _searchToken;
+  CancelToken? _catalogToken;
+  String _countryCode = 'RU';
+  @override
+  bool catalogFromCache = false;
+  @override
+  bool searchFromCache = false;
+
+  @override
+  void setCountryCode(String code) {
+    _countryCode = code;
+    _catalogToken?.cancel();
+    cancelSearch();
+  }
+
+  @override
+  Future<List<RadioCountry>> getCountries() => _browserService.getCountries();
+
+  @override
+  Future<RadioStation?> getStationById(String id) =>
+      _browserService.getStationById(id);
 
   @override
   Stream<String?> get currentStationStream =>
@@ -50,8 +89,24 @@ class RadioRepositoryImpl implements RadioRepository, CancelableSearch {
 
   @override
   Future<List<RadioStation>> getRadioStations() async {
+    final code = _countryCode;
+    final token = CancelToken();
+    _catalogToken = token;
     try {
-      return await _browserService.getPopularStations(limit: 100);
+      final stations = await _browserService.getStationsByCountry(
+        code,
+        cancelToken: token,
+      );
+      final result = stations
+          .where(
+            (station) =>
+                station.countrycode.isEmpty ||
+                station.countrycode.toUpperCase() == code,
+          )
+          .toList();
+      if (!token.isCancelled) catalogFromCache = false;
+      _saveCache('catalog', 'catalog_$code', result, token);
+      return result;
     } on DioException catch (error) {
       if (error.type == DioExceptionType.cancel) rethrow;
       final status = error.response?.statusCode;
@@ -63,20 +118,89 @@ class RadioRepositoryImpl implements RadioRepository, CancelableSearch {
         name: 'radio.catalog',
         error: error.runtimeType,
       );
-      return _getFallbackStations();
+      List<RadioStation>? cached;
+      try {
+        cached = await _storage.loadStationCache('catalog_$code');
+      } catch (_) {}
+      if (token.isCancelled) {
+        throw DioException(
+          requestOptions: RequestOptions(),
+          type: DioExceptionType.cancel,
+        );
+      }
+      if (cached != null) {
+        catalogFromCache = true;
+        return cached;
+      }
+      catalogFromCache = false;
+      final fallback = _getFallbackStations()
+          .where((station) => station.countrycode == code)
+          .toList();
+      if (fallback.isEmpty) rethrow;
+      return fallback;
     }
   }
 
   @override
-  Future<List<RadioStation>> searchStations(String query) {
+  Future<List<RadioStation>> searchStations(String query) async {
     cancelSearch();
     final token = CancelToken();
     _searchToken = token;
-    return _browserService.searchStations(
-      name: query,
-      limit: 50,
-      cancelToken: token,
-    );
+    final code = _countryCode;
+    final key = 'search_${base64Url.encode(utf8.encode('$code:$query'))}';
+    try {
+      final stations = await _browserService.searchStations(
+        name: query,
+        countryCode: code,
+        limit: 50,
+        cancelToken: token,
+      );
+      if (!token.isCancelled) searchFromCache = false;
+      _saveCache('search', key, stations, token);
+      return stations;
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel) rethrow;
+      final status = error.response?.statusCode;
+      if (status != null && status < 500 && status != 408 && status != 429) {
+        rethrow;
+      }
+      List<RadioStation>? cached;
+      try {
+        cached = await _storage.loadStationCache(key);
+      } catch (_) {}
+      if (token.isCancelled) {
+        throw DioException(
+          requestOptions: RequestOptions(),
+          type: DioExceptionType.cancel,
+        );
+      }
+      if (cached != null) {
+        searchFromCache = true;
+        return cached;
+      }
+      rethrow;
+    }
+  }
+
+  void _saveCache(
+    String type,
+    String key,
+    List<RadioStation> stations,
+    CancelToken token,
+  ) {
+    _cacheWrites = _cacheWrites
+        .then((_) async {
+          if (!token.isCancelled) {
+            await _storage.saveStationCache(type, key, stations);
+          }
+        })
+        .catchError((Object error) {
+          developer.log(
+            'Catalog cache write failed',
+            name: 'radio.catalog',
+            error: error.runtimeType,
+          );
+        });
   }
 
   @override
@@ -157,6 +281,7 @@ class RadioRepositoryImpl implements RadioRepository, CancelableSearch {
 
   @override
   void dispose() {
+    _catalogToken?.cancel();
     cancelSearch();
     unawaited(
       _audioService.dispose().catchError((Object error) {

@@ -3,10 +3,121 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/radio_station.dart';
+import 'models/radio_country.dart';
 
 class StorageService {
   static const _legacyKey = 'favorite_stations';
   static const _favoritesKey = 'favorite_stations_v2';
+
+  Future<String?> loadCountryCode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('catalog_country_code');
+  }
+
+  Future<void> saveCountryCode(String code) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setString('catalog_country_code', code)) {
+      throw StateError('Could not save country');
+    }
+  }
+
+  Future<List<RadioCountry>> loadCountries() async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      final data = jsonDecode(prefs.getString('radio_countries') ?? '');
+      if (data is! Map || data['version'] != 1 || data['countries'] is! List) {
+        return [];
+      }
+      final result = <RadioCountry>[];
+      for (final entry in data['countries'] as List) {
+        if (entry is! Map ||
+            entry['code'] is! String ||
+            entry['name'] is! String) {
+          continue;
+        }
+        final code = RadioCountry.normalizeCode(entry['code'] as String);
+        final name = (entry['name'] as String).trim();
+        if (code != null && name.isNotEmpty) {
+          result.add(RadioCountry(code: code, name: name));
+        }
+      }
+      return result;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveCountries(List<RadioCountry> countries) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'radio_countries',
+      jsonEncode({
+        'version': 1,
+        'updated': DateTime.now().millisecondsSinceEpoch,
+        'countries': countries
+            .map((country) => {'code': country.code, 'name': country.name})
+            .toList(),
+      }),
+    );
+  }
+
+  Future<List<RadioStation>?> loadStationCache(String key) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('station_cache_$key');
+    if (raw == null) return null;
+    try {
+      final data = jsonDecode(raw);
+      if (data is! Map || data['version'] != 1 || data['stations'] is! List) {
+        return null;
+      }
+      final records = data['stations'] as List;
+      final stations = records
+          .map(
+            (entry) =>
+                RadioStation.fromJson(Map<String, dynamic>.from(entry as Map)),
+          )
+          .toList();
+      final type = key.startsWith('search_') ? 'search' : 'catalog';
+      final indexKey = 'station_cache_index_$type';
+      final index = prefs.getStringList(indexKey) ?? <String>[];
+      final cacheKey = 'station_cache_$key';
+      index.remove(cacheKey);
+      index.insert(0, cacheKey);
+      try {
+        await prefs.setStringList(indexKey, index);
+      } catch (_) {}
+      return stations;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveStationCache(
+    String type,
+    String key,
+    List<RadioStation> stations,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final cacheKey = 'station_cache_$key';
+    final indexKey = 'station_cache_index_$type';
+    final index = prefs.getStringList(indexKey) ?? <String>[];
+    if (!await prefs.setString(
+      cacheKey,
+      jsonEncode({
+        'version': 1,
+        'updated': DateTime.now().millisecondsSinceEpoch,
+        'stations': stations.map((station) => station.toJson()).toList(),
+      }),
+    )) {
+      return;
+    }
+    index.remove(cacheKey);
+    index.insert(0, cacheKey);
+    while (index.length > 8) {
+      await prefs.remove(index.removeLast());
+    }
+    await prefs.setStringList(indexKey, index);
+  }
 
   Future<({List<String> mirrors, String? last, DateTime? updated})>
   loadRadioBrowserMirrors() async {
@@ -42,6 +153,15 @@ class StorageService {
   Future<List<RadioStation>> loadFavoriteStations() async {
     final prefs = await SharedPreferences.getInstance();
     return (await _read(prefs)).values.whereType<RadioStation>().toList();
+  }
+
+  Future<List<String>> loadUnresolvedFavoriteIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    final entries = await _read(prefs);
+    return entries.entries
+        .where((entry) => entry.value == null)
+        .map((entry) => entry.key)
+        .toList();
   }
 
   Future<List<RadioStation>> resolveFavorites(

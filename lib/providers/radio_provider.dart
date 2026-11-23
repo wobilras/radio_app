@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../data/models/radio_station.dart';
 import '../data/repositories/radio_repository.dart';
 import '../data/storage.dart';
+import '../data/models/radio_country.dart';
 
 enum TabType { stations, favorites }
 
@@ -20,6 +21,14 @@ class RadioProvider extends ChangeNotifier {
   bool _disposed = false;
   bool _isLoading = false;
   Future<void>? _catalogLoad;
+  int _catalogRequest = 0;
+  String _countryCode = 'RU';
+  bool _countryReady = false;
+  Future<void> _countrySaves = Future.value();
+  int _countrySelection = 0;
+  String? _countryError;
+  bool _catalogFromCache = false;
+  bool _searchFromCache = false;
   bool _isSearching = false;
   String? _currentPlayingId;
   RadioStation? _currentStation;
@@ -63,6 +72,11 @@ class RadioProvider extends ChangeNotifier {
   TabType get currentTab => _currentTab;
   String get searchQuery => _searchQuery;
   TextEditingController get searchController => _searchController;
+  String get countryCode => _countryCode;
+  String? get countryError => _countryError;
+  bool get showingCachedStations =>
+      _currentTab == TabType.stations &&
+      (_searchQuery.isEmpty ? _catalogFromCache : _searchFromCache);
 
   List<RadioStation> get filteredStations {
     if (_currentTab == TabType.favorites) return favoriteStations;
@@ -92,11 +106,53 @@ class RadioProvider extends ChangeNotifier {
       if (_disposed) return;
       await _loadFavoriteStations();
       if (_disposed) return;
+      unawaited(_restoreLegacyFavorites());
+      String? saved;
+      try {
+        saved = await _storage.loadCountryCode();
+      } catch (_) {}
+      if (_disposed) return;
+      if (_countrySelection == 0) {
+        _countryCode =
+            RadioCountry.normalizeCode(saved) ??
+            RadioCountry.normalizeCode(
+              WidgetsBinding.instance.platformDispatcher.locale.countryCode,
+            ) ??
+            'RU';
+      }
+      final repository = _repository;
+      if (repository is CountryCatalog) {
+        (repository as CountryCatalog).setCountryCode(_countryCode);
+      }
+      _countryReady = true;
+      _publish();
+      if (_searchQuery.isNotEmpty) unawaited(reloadActive());
       await loadStations();
     } catch (_) {
       _catalogError = 'Не удалось запустить радио.';
       _publish();
     }
+  }
+
+  Future<void> _restoreLegacyFavorites() async {
+    final repository = _repository;
+    if (repository is! CountryCatalog) return;
+    try {
+      final ids = await _storage.loadUnresolvedFavoriteIds();
+      for (final id in ids) {
+        if (_disposed) return;
+        try {
+          final station = await (repository as CountryCatalog).getStationById(
+            id,
+          );
+          if (station != null && !_disposed) {
+            await _queueFavoriteChange(() async {
+              _favoriteStations = await _storage.resolveFavorites([station]);
+            });
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
 
   void _publish() {
@@ -116,12 +172,90 @@ class RadioProvider extends ChangeNotifier {
     _searchQuery = query;
     _searchError = null;
     _searchResults = [];
+    _searchFromCache = false;
     _isSearching = query.isNotEmpty;
     _publish();
-    if (query.isNotEmpty) {
+    if (query.isNotEmpty && _countryReady) {
       _searchDebounceTimer = Timer(const Duration(milliseconds: 500), () {
         unawaited(_performSearch(query, request));
       });
+    }
+  }
+
+  Future<List<RadioCountry>> loadCountries() async {
+    final repository = _repository;
+    if (repository is CountryCatalog) {
+      try {
+        final countries = List<RadioCountry>.of(
+          await (repository as CountryCatalog).getCountries(),
+        );
+        if (countries.isNotEmpty) {
+          try {
+            await _storage.saveCountries(countries);
+          } catch (_) {}
+          if (!countries.any((country) => country.code == _countryCode)) {
+            countries.add(RadioCountry(code: _countryCode, name: _countryCode));
+          }
+          return countries;
+        }
+      } catch (_) {}
+    }
+    try {
+      final cached = await _storage.loadCountries();
+      if (cached.isNotEmpty) {
+        if (!cached.any((country) => country.code == _countryCode)) {
+          cached.add(RadioCountry(code: _countryCode, name: _countryCode));
+        }
+        return cached;
+      }
+    } catch (_) {}
+    return [
+      const RadioCountry(code: 'RU', name: 'Россия'),
+      const RadioCountry(code: 'DE', name: 'Германия'),
+      const RadioCountry(code: 'US', name: 'США'),
+      const RadioCountry(code: 'UA', name: 'Украина'),
+      if (!{'RU', 'DE', 'US', 'UA'}.contains(_countryCode))
+        RadioCountry(code: _countryCode, name: _countryCode),
+    ];
+  }
+
+  Future<void> selectCountry(String value) async {
+    final code = RadioCountry.normalizeCode(value);
+    if (code == null) return;
+    final selection = ++_countrySelection;
+    final changed = code != _countryCode;
+    _countryCode = code;
+    _countryError = null;
+    if (changed) {
+      final repository = _repository;
+      if (repository is CountryCatalog) {
+        (repository as CountryCatalog).setCountryCode(code);
+      }
+      _catalogRequest++;
+      _searchRequest++;
+      _searchDebounceTimer?.cancel();
+      _stations = [];
+      _searchResults = [];
+      _catalogFromCache = false;
+      _searchFromCache = false;
+      _catalogLoad = null;
+      if (_countryReady) {
+        unawaited(loadStations());
+        if (_searchQuery.isNotEmpty && _currentTab == TabType.stations) {
+          unawaited(reloadActive());
+        }
+      }
+    }
+    _publish();
+    final save = _countrySaves.then((_) => _storage.saveCountryCode(code));
+    _countrySaves = save.catchError((Object _) {});
+    try {
+      await save;
+    } catch (_) {
+      if (!_disposed && selection == _countrySelection) {
+        _countryError = 'Не удалось сохранить страну.';
+        _publish();
+      }
     }
   }
 
@@ -158,9 +292,13 @@ class RadioProvider extends ChangeNotifier {
       final results = await _repository.searchStations(query);
       if (!_disposed && request == _searchRequest) {
         _searchResults = results;
+        final source = _repository;
+        _searchFromCache =
+            source is CacheStatus && (source as CacheStatus).searchFromCache;
         _searchError = null;
         if (results.isNotEmpty) {
           await _queueFavoriteChange(() async {
+            if (_disposed || request != _searchRequest) return;
             _favoriteStations = await _storage.resolveFavorites(results);
           });
         }
@@ -206,24 +344,34 @@ class RadioProvider extends ChangeNotifier {
     });
   }
 
-  Future<void> loadStations() =>
-      _catalogLoad ??= _loadCatalog().whenComplete(() {
-        _catalogLoad = null;
-      });
+  Future<void> loadStations() {
+    if (_catalogLoad != null) return _catalogLoad!;
+    late final Future<void> load;
+    load = _loadCatalog().whenComplete(() {
+      if (identical(_catalogLoad, load)) _catalogLoad = null;
+    });
+    return _catalogLoad = load;
+  }
 
   Future<void> _loadCatalog() async {
+    final request = ++_catalogRequest;
     _catalogError = null;
     _setLoading(true);
     try {
       final stations = await _repository.getRadioStations();
-      if (_disposed) return;
+      if (_disposed || request != _catalogRequest) return;
       _stations = stations;
+      final source = _repository;
+      _catalogFromCache =
+          source is CacheStatus && (source as CacheStatus).catalogFromCache;
       if (stations.isNotEmpty) {
         await _queueFavoriteChange(() async {
+          if (_disposed || request != _catalogRequest) return;
           _favoriteStations = await _storage.resolveFavorites(stations);
         });
       }
     } catch (error) {
+      if (_disposed || request != _catalogRequest) return;
       developer.log(
         'Catalog load failed',
         name: 'radio.catalog',
@@ -233,7 +381,7 @@ class RadioProvider extends ChangeNotifier {
           ? 'Каталог вернул повреждённые данные.'
           : 'Не удалось загрузить каталог.';
     } finally {
-      _setLoading(false);
+      if (request == _catalogRequest) _setLoading(false);
     }
   }
 
