@@ -3,6 +3,16 @@ import 'dart:developer' as developer;
 
 import 'package:just_audio/just_audio.dart';
 
+import 'models/radio_station.dart';
+
+enum RadioPlaybackPhase { idle, loading, playing, buffering, paused, failed }
+
+typedef RadioPlayback = ({
+  RadioStation? station,
+  RadioPlaybackPhase phase,
+  String? icyTitle,
+});
+
 class PlaybackFailure {
   const PlaybackFailure(this.stationId);
   final String stationId;
@@ -11,16 +21,23 @@ class PlaybackFailure {
 class AudioPlayerService {
   AudioPlayerService({
     AudioPlayer Function()? playerFactory,
+    this.configurePlatform,
     this.startTimeout = const Duration(seconds: 12),
     this.bufferTimeout = const Duration(seconds: 20),
-  }) : _createPlayer = playerFactory ?? AudioPlayer.new;
+  }) : _createPlayer =
+           playerFactory ?? (() => AudioPlayer(handleInterruptions: false));
 
   final AudioPlayer Function() _createPlayer;
+  final Future<void> Function(AudioPlayerService)? configurePlatform;
+  Future<void>? _platformSetup;
   final Duration startTimeout;
   final Duration bufferTimeout;
   AudioPlayer? _player;
   StreamSubscription<PlayerState>? _stateSubscription;
   StreamSubscription<PlayerException>? _errorSubscription;
+  StreamSubscription<IcyMetadata?>? _icySubscription;
+  int _transportCommand = 0;
+  String? _interruptedStationId;
   Timer? _bufferTimer;
   int _intent = 0;
   Completer<void> _intentCancelled = Completer<void>();
@@ -38,6 +55,15 @@ class AudioPlayerService {
   int _candidateIndex = 0;
   final _currentStationController = StreamController<String?>.broadcast();
   final _failureController = StreamController<PlaybackFailure>.broadcast();
+  final _playbackController = StreamController<RadioPlayback>.broadcast();
+  RadioPlayback _playback = (
+    station: null,
+    phase: RadioPlaybackPhase.idle,
+    icyTitle: null,
+  );
+
+  RadioPlayback get playback => _playback;
+  Stream<RadioPlayback> get playbackStream => _playbackController.stream;
 
   Stream<String?> get currentStationStream => _currentStationController.stream;
   Stream<PlaybackFailure> get playbackFailureStream =>
@@ -45,6 +71,9 @@ class AudioPlayerService {
   String? get currentStationId => _currentStationId;
 
   Future<void> initialize() async {
+    if (_disposed || _player != null) return;
+    final configure = configurePlatform;
+    if (configure != null) await (_platformSetup ??= configure(this));
     if (_disposed || _player != null) return;
     final player = _createPlayer();
     _player = player;
@@ -56,11 +85,21 @@ class AudioPlayerService {
     String stationId,
     String streamUrl, {
     List<String>? candidates,
+    RadioStation? station,
   }) async {
+    if (_disposed) return false;
     final intent = _newIntent();
     _bufferTimer?.cancel();
     _bufferTimer = null;
     _selectedStationId = stationId;
+    _interruptedStationId = null;
+    _publish(
+      RadioPlaybackPhase.loading,
+      station:
+          station ??
+          RadioStation(stationuuid: stationId, name: stationId, url: streamUrl),
+      clearIcy: true,
+    );
     _paused = false;
     _started = false;
     _candidateIndex = 0;
@@ -75,17 +114,26 @@ class AudioPlayerService {
     );
     final recentlyFailed = _candidates.where(_recentFailures.containsKey);
     _candidates = [...healthy, ...recentlyFailed];
+    try {
+      await _preparePlayer();
+      if (!_isCurrent(intent) || _paused) return false;
+      return await _tryCandidates(intent, reportFailure: false);
+    } catch (_) {
+      if (!_isCurrent(intent) || _paused) return false;
+      _publish(RadioPlaybackPhase.failed, clearIcy: true);
+      rethrow;
+    }
+  }
+
+  Future<void> _preparePlayer() async {
     await initialize();
-    if (!_isCurrent(intent)) return false;
     final stopping = _stopping;
     if (stopping != null) {
       await _untilCancelled(
         stopping,
         _intentCancelled.future,
       ).timeout(startTimeout);
-      if (!_isCurrent(intent)) return false;
     }
-    return _tryCandidates(intent, reportFailure: false);
   }
 
   Future<bool> _tryCandidates(int intent, {required bool reportFailure}) async {
@@ -100,17 +148,25 @@ class AudioPlayerService {
         final startError = Completer<void>();
         _startupError = startError;
         final startedAt = Stopwatch()..start();
+        final sourceStartedAt = DateTime.now().millisecondsSinceEpoch;
+        _publish(
+          reportFailure
+              ? RadioPlaybackPhase.buffering
+              : RadioPlaybackPhase.loading,
+          clearIcy: true,
+        );
         _bufferTimer?.cancel();
         _bufferTimer = null;
         _started = false;
         try {
           await _untilCancelled(
-            player.setUrl(url),
+            player.setUrl(url, tag: attempt),
             cancelled,
           ).timeout(startTimeout);
           if (!_isCurrent(intent) || attempt != _attempt) return false;
           if (_paused) return false;
           if (startError.isCompleted) throw StateError('Stream failed');
+          _watchIcy(player, intent, attempt, sourceStartedAt);
           unawaited(
             player.play().catchError((Object error) {
               if (_isCurrent(intent) && attempt == _attempt) _onError();
@@ -121,8 +177,11 @@ class AudioPlayerService {
             throw TimeoutException('Stream start timed out');
           }
           await _waitUntilReady(player, startError, remaining, cancelled);
-          if (!_isCurrent(intent) || attempt != _attempt) return false;
+          if (!_isCurrent(intent) || attempt != _attempt || _paused) {
+            return false;
+          }
           _started = true;
+          _publish(RadioPlaybackPhase.playing);
           _setCurrentStation(_selectedStationId);
           return true;
         } catch (error) {
@@ -142,6 +201,7 @@ class AudioPlayerService {
           } catch (_) {}
           if (_stopping != null && _isCurrent(intent)) {
             _currentStationId = null;
+            _publish(RadioPlaybackPhase.failed, clearIcy: true);
             if (reportFailure && _selectedStationId != null) {
               _failureController.add(PlaybackFailure(_selectedStationId!));
               return false;
@@ -154,6 +214,7 @@ class AudioPlayerService {
       }
       if (_isCurrent(intent)) {
         _currentStationId = null;
+        _publish(RadioPlaybackPhase.failed, clearIcy: true);
         if (reportFailure && _selectedStationId != null) {
           _failureController.add(PlaybackFailure(_selectedStationId!));
         } else {
@@ -221,10 +282,52 @@ class AudioPlayerService {
     }
   }
 
+  void _watchIcy(AudioPlayer player, int intent, int attempt, int startedAt) {
+    unawaited(_icySubscription?.cancel());
+    _icySubscription = player.icyMetadataStream.listen((metadata) {
+      final title = metadata?.info?.title?.trim();
+      if (title == null ||
+          title.isEmpty ||
+          !_isCurrent(intent) ||
+          attempt != _attempt ||
+          _playback.phase == RadioPlaybackPhase.failed ||
+          player.sequenceState.currentSource?.tag != attempt) {
+        return;
+      }
+      // A newly subscribed stream can replay the previous source's metadata.
+      final event = player.playbackEvent;
+      if (event.updateTime.millisecondsSinceEpoch < startedAt ||
+          event.icyMetadata != metadata) {
+        return;
+      }
+      _publish(_playback.phase, icyTitle: title);
+    });
+  }
+
+  void _publish(
+    RadioPlaybackPhase phase, {
+    RadioStation? station,
+    String? icyTitle,
+    bool clearIcy = false,
+  }) {
+    if (_disposed) return;
+    final next = (
+      station: phase == RadioPlaybackPhase.idle
+          ? null
+          : station ?? _playback.station,
+      phase: phase,
+      icyTitle: clearIcy ? null : icyTitle ?? _playback.icyTitle,
+    );
+    if (next == _playback) return;
+    _playback = next;
+    _playbackController.add(next);
+  }
+
   void _onState(PlayerState state) {
     if (!_started || _paused || _switchingIntent != null || _disposed) return;
     // Some backends report playing=false while buffering without a user pause.
     if (state.processingState == ProcessingState.buffering) {
+      _publish(RadioPlaybackPhase.buffering);
       final intent = _intent;
       final attempt = _attempt;
       _bufferTimer ??= Timer(bufferTimeout, () {
@@ -234,7 +337,15 @@ class AudioPlayerService {
     } else {
       _bufferTimer?.cancel();
       _bufferTimer = null;
-      if (state.processingState == ProcessingState.completed) _onError();
+      if (state.processingState == ProcessingState.completed) {
+        _onError();
+      } else if (state.processingState == ProcessingState.ready) {
+        _publish(
+          state.playing
+              ? RadioPlaybackPhase.playing
+              : RadioPlaybackPhase.paused,
+        );
+      }
     }
   }
 
@@ -253,6 +364,10 @@ class AudioPlayerService {
     _started = false;
     _bufferTimer?.cancel();
     _bufferTimer = null;
+    _publish(RadioPlaybackPhase.buffering, clearIcy: true);
+    if (_candidateIndex >= _candidates.length) {
+      unawaited(_stopPlayer().catchError((Object _) {}));
+    }
     unawaited(_tryCandidates(intent, reportFailure: true));
   }
 
@@ -263,29 +378,85 @@ class AudioPlayerService {
     _bufferTimer = null;
     _started = false;
     _selectedStationId = null;
+    _interruptedStationId = null;
+    _publish(RadioPlaybackPhase.idle, clearIcy: true);
     _setCurrentStation(null);
     await _stopPlayer();
   }
 
-  Future<void> pauseStation(String stationId) async {
-    if (_selectedStationId != stationId || _disposed) return;
+  Future<void> pauseStation(String stationId) {
+    if (_selectedStationId != stationId || _disposed) return Future.value();
+    _interruptedStationId = null;
+    return _pause();
+  }
+
+  Future<void> _pause() async {
+    final command = ++_transportCommand;
     _paused = true;
     _bufferTimer?.cancel();
     _bufferTimer = null;
-    await _player?.pause();
+
+    var intent = _intent;
+    if (!_started && _switchingIntent == intent) {
+      intent = _newIntent();
+      if (_candidateIndex > 0) _candidateIndex--;
+      await _stopPlayer();
+    } else {
+      try {
+        await _player?.pause();
+      } catch (_) {
+        if (_isCurrent(intent) && command == _transportCommand) _paused = false;
+        rethrow;
+      }
+    }
+    if (_isCurrent(intent) && command == _transportCommand && _paused) {
+      _publish(RadioPlaybackPhase.paused);
+    }
   }
 
   Future<void> resumeStation(String stationId) async {
     if (_selectedStationId != stationId || _disposed) return;
+    _interruptedStationId = null;
+    ++_transportCommand;
     _paused = false;
-    if (!_started && _switchingIntent == null && _candidateIndex > 0) {
-      _candidateIndex--;
-      await _tryCandidates(_intent, reportFailure: true);
+    final intent = _intent;
+    if (!_started) {
+      _publish(RadioPlaybackPhase.loading);
+      try {
+        await _preparePlayer();
+        if (_isCurrent(intent) && !_paused) {
+          await _tryCandidates(intent, reportFailure: true);
+        }
+      } catch (_) {
+        if (!_isCurrent(intent) || _paused) return;
+        _publish(RadioPlaybackPhase.failed, clearIcy: true);
+        rethrow;
+      }
       return;
     }
-    final player = _player;
-    if (player == null) throw StateError('Audio player is unavailable');
-    unawaited(player.play().catchError((Object _) => _onError()));
+    final attempt = _attempt;
+    unawaited(
+      _player!.play().catchError((Object _) {
+        if (_isCurrent(intent) && attempt == _attempt) _onError();
+      }),
+    );
+  }
+
+  Future<void> interrupt({required bool canResume}) async {
+    final stationId = _selectedStationId;
+    if (stationId == null || _playback.phase == RadioPlaybackPhase.failed) {
+      return;
+    }
+    if (!canResume) _interruptedStationId = null;
+    if (_paused) return;
+    _interruptedStationId = canResume ? stationId : null;
+    await _pause();
+  }
+
+  Future<void> endInterruption({required bool canResume}) async {
+    final stationId = _interruptedStationId;
+    _interruptedStationId = null;
+    if (canResume && stationId != null) await resumeStation(stationId);
   }
 
   bool _isCurrent(int intent) => !_disposed && _intent == intent;
@@ -305,8 +476,10 @@ class AudioPlayerService {
     _bufferTimer = null;
     await _stateSubscription?.cancel();
     await _errorSubscription?.cancel();
+    await _icySubscription?.cancel();
     await _player?.dispose();
     await _currentStationController.close();
     await _failureController.close();
+    await _playbackController.close();
   }
 }

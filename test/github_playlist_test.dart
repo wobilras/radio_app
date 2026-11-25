@@ -60,6 +60,7 @@ class RecordingPlayback extends Fake implements AudioPlayerService {
     String stationId,
     String streamUrl, {
     List<String>? candidates,
+    RadioStation? station,
   }) async {
     urls = candidates;
     return true;

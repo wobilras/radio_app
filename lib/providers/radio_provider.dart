@@ -4,6 +4,7 @@ import 'dart:developer' as developer;
 import 'package:flutter/material.dart';
 
 import '../data/models/radio_station.dart';
+import '../data/radio_player.dart';
 import '../data/repositories/radio_repository.dart';
 import '../data/storage.dart';
 import '../data/models/radio_country.dart';
@@ -44,6 +45,10 @@ class RadioProvider extends ChangeNotifier {
   String _searchQuery = '';
   int _searchRequest = 0;
   final TextEditingController _searchController = TextEditingController();
+  PlaybackUpdates? _playbackUpdates;
+  RadioPlaybackPhase _playbackPhase = RadioPlaybackPhase.idle;
+  String? _icyTitle;
+  StreamSubscription<RadioPlayback>? _playbackSubscription;
   StreamSubscription? _currentStationSubscription;
   StreamSubscription? _playbackFailureSubscription;
   Timer? _searchDebounceTimer;
@@ -58,6 +63,10 @@ class RadioProvider extends ChangeNotifier {
   String? get currentPlayingId => _paused ? null : _currentPlayingId;
   RadioStation? get currentStation => _currentStation;
   bool get isPaused => _paused;
+  bool get isBuffering =>
+      _playbackPhase == RadioPlaybackPhase.buffering ||
+      _playbackPhase == RadioPlaybackPhase.loading;
+  String? get icyTitle => _icyTitle;
   bool get playbackBusy => _playbackBusy || _pendingPlaybackId != null;
   String? get catalogError => _currentTab == TabType.favorites
       ? null
@@ -86,6 +95,21 @@ class RadioProvider extends ChangeNotifier {
 
   RadioProvider({required this._repository, required this._storage}) {
     _searchController.addListener(_onSearchChanged);
+    final repository = _repository;
+    if (repository is PlaybackUpdates) {
+      final updates = repository as PlaybackUpdates;
+      _playbackUpdates = updates;
+      _applyPlayback(updates.playback);
+      _playbackSubscription = updates.playbackStream.listen((state) {
+        if (state == updates.playback) _applyPlayback(state);
+      });
+    } else {
+      _attachLegacyPlayback();
+    }
+    unawaited(_initialize());
+  }
+
+  void _attachLegacyPlayback() {
     _currentPlayingId = _repository.currentStationId;
     _currentStationSubscription = _repository.currentStationStream.listen((
       stationId,
@@ -116,7 +140,29 @@ class RadioProvider extends ChangeNotifier {
             }
           });
     }
-    unawaited(_initialize());
+  }
+
+  void _applyPlayback(RadioPlayback state) {
+    if (_disposed) return;
+    final station = state.station;
+    _playbackPhase = state.phase;
+    _currentStation = station;
+    _icyTitle = state.icyTitle;
+    _paused = state.phase == RadioPlaybackPhase.paused;
+    _currentPlayingId = switch (state.phase) {
+      RadioPlaybackPhase.playing ||
+      RadioPlaybackPhase.buffering ||
+      RadioPlaybackPhase.paused => station?.stationuuid,
+      _ => null,
+    };
+    _playbackFailure =
+        state.phase == RadioPlaybackPhase.failed && station != null
+        ? (
+            message: 'Не удалось воспроизвести станцию.',
+            retry: () => _startPlayback(station),
+          )
+        : null;
+    _publish();
   }
 
   Future<void> _initialize() async {
@@ -423,10 +469,12 @@ class RadioProvider extends ChangeNotifier {
   }
 
   Future<void> _startPlayback(RadioStation station) {
-    _currentStation = station;
-    _currentPlayingId = null;
-    _paused = false;
-    _publish();
+    if (_playbackUpdates == null) {
+      _currentStation = station;
+      _currentPlayingId = null;
+      _paused = false;
+      _publish();
+    }
     return _runPlayback(
       station.stationuuid,
       () => _repository.playStation(station),
@@ -448,7 +496,9 @@ class RadioProvider extends ChangeNotifier {
       } else {
         await _repository.pauseStation(station.stationuuid);
       }
-      if (request == _playbackRequest && _currentStation == station) {
+      if (_playbackUpdates == null &&
+          request == _playbackRequest &&
+          _currentStation == station) {
         _paused = !wasPaused;
         _playbackFailure = null;
       }
@@ -485,7 +535,7 @@ class RadioProvider extends ChangeNotifier {
     _pendingPlaybackId = pendingId;
     try {
       await action();
-      if (request == _playbackRequest) {
+      if (_playbackUpdates == null && request == _playbackRequest) {
         _playbackFailure = null;
         if (pendingId == null) {
           _currentStation = null;
@@ -534,6 +584,7 @@ class RadioProvider extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _searchDebounceTimer?.cancel();
+    _playbackSubscription?.cancel();
     _currentStationSubscription?.cancel();
     _playbackFailureSubscription?.cancel();
     _searchController.dispose();

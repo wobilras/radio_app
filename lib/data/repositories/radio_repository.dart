@@ -41,6 +41,11 @@ abstract class CacheStatus {
   bool get searchFromCache;
 }
 
+abstract class PlaybackUpdates {
+  RadioPlayback get playback;
+  Stream<RadioPlayback> get playbackStream;
+}
+
 abstract class PlaybackErrors {
   Stream<PlaybackFailure> get playbackFailureStream;
 }
@@ -51,6 +56,7 @@ class RadioRepositoryImpl
         CancelableSearch,
         CountryCatalog,
         CacheStatus,
+        PlaybackUpdates,
         PlaybackErrors {
   RadioRepositoryImpl({
     RadioBrowserService? browserService,
@@ -214,8 +220,13 @@ class RadioRepositoryImpl
   String? get currentStationId => _audioService.currentStationId;
 
   @override
+  RadioPlayback get playback => _audioService.playback;
+
+  @override
+  Stream<RadioPlayback> get playbackStream => _audioService.playbackStream;
+
+  @override
   Future<void> initialize() async {
-    await _audioService.initialize();
     unawaited(_loadFavoritePlaylistCaches());
   }
 
@@ -395,6 +406,7 @@ class RadioRepositoryImpl
       id,
       station.url,
       candidates: candidates,
+      station: station,
     );
     if (started && !id.startsWith('fallback-')) {
       unawaited(_browserService.registerStationClick(id));

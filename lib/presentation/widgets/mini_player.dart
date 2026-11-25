@@ -158,11 +158,16 @@ class _PlaybackButton extends StatelessWidget {
       tooltip: failure != null
           ? 'Повторить воспроизведение'
           : (radio.isPaused ? 'Продолжить' : 'Пауза'),
-      icon: Icon(
-        failure != null
-            ? Icons.refresh
-            : (radio.isPaused ? Icons.play_arrow : Icons.pause),
-      ),
+      icon: radio.isBuffering && failure == null
+          ? const SizedBox.square(
+              dimension: 22,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(
+              failure != null
+                  ? Icons.refresh
+                  : (radio.isPaused ? Icons.play_arrow : Icons.pause),
+            ),
       iconSize: 30,
     );
   }
@@ -220,6 +225,7 @@ class _PlayerSheet extends StatelessWidget {
                   textAlign: TextAlign.center,
                 ),
               ),
+              if (radio.icyTitle case final title?) _IcyTrack(title: title),
               if (radio.playbackFailure != null) ...[
                 Text(radio.playbackFailure!.message),
               ],
@@ -244,6 +250,36 @@ class _PlayerSheet extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _IcyTrack extends StatelessWidget {
+  const _IcyTrack({required this.title});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final parts = title
+        .split(RegExp(r'\s+[-–—]\s+'))
+        .map((part) => part.trim())
+        .toList();
+    final split = parts.length == 2 && parts.every((part) => part.isNotEmpty);
+    final textTheme = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+      child: Column(
+        children: [
+          Text('Сейчас играет', style: textTheme.labelMedium),
+          Text(
+            split ? parts[1] : title,
+            style: textTheme.titleMedium,
+            textAlign: TextAlign.center,
+          ),
+          if (split) Text(parts[0], textAlign: TextAlign.center),
+        ],
       ),
     );
   }

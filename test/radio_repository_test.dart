@@ -25,6 +25,7 @@ class RecordingAudio extends Fake implements AudioPlayerService {
     String id,
     String url, {
     List<String>? candidates,
+    RadioStation? station,
   }) async {
     played.add(id);
     return true;

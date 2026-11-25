@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:radio_app/data/models/radio_station.dart';
+import 'package:radio_app/data/radio_audio_handler.dart';
 import 'package:radio_app/data/radio_player.dart';
 import 'package:radio_app/data/repositories/radio_repository.dart';
 import 'package:radio_app/data/storage.dart';
@@ -12,6 +13,8 @@ import 'package:radio_app/presentation/widgets/mini_player.dart';
 import 'package:radio_app/presentation/widgets/radio_station_tile.dart';
 import 'package:radio_app/providers/radio_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'radio_player_test.dart' show FakeAudioPlayer;
 
 class FakeRadioRepository implements RadioRepository {
   @override
@@ -107,7 +110,117 @@ class LateFailureRepository extends FakeRadioRepository
   }
 }
 
+class SharedPlaybackRepository extends FakeRadioRepository
+    implements PlaybackUpdates {
+  SharedPlaybackRepository(this.service);
+
+  final AudioPlayerService service;
+
+  @override
+  RadioPlayback get playback => service.playback;
+
+  @override
+  Stream<RadioPlayback> get playbackStream => service.playbackStream;
+
+  @override
+  Future<void> playStation(RadioStation station) async {
+    await service.playStation(
+      station.stationuuid,
+      station.url,
+      station: station,
+    );
+  }
+
+  @override
+  Future<void> pauseStation(String stationId) =>
+      service.pauseStation(stationId);
+
+  @override
+  Future<void> resumeStation(String stationId) =>
+      service.resumeStation(stationId);
+
+  @override
+  Future<void> stopStation() => service.stop();
+
+  @override
+  void dispose() {
+    unawaited(service.dispose());
+    super.dispose();
+  }
+}
+
 void main() {
+  testWidgets(
+    'system playback changes reach the UI and ICY stays in the sheet',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final native = FakeAudioPlayer();
+      final service = AudioPlayerService(playerFactory: () => native);
+      final handler = RadioAudioHandler(service);
+      final repository = SharedPlaybackRepository(service);
+      final provider = RadioProvider(
+        repository: repository,
+        storage: StorageService(),
+      );
+      addTearDown(provider.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: provider,
+          child: const MaterialApp(home: MainScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await provider.playStation(repository.stations.first);
+      native.emitIcy('Artist - First Track');
+      await tester.pumpAndSettle();
+      expect(find.text('First Track'), findsNothing);
+
+      final miniPlayer = find.byType(MiniPlayer);
+      await tester.tap(
+        find.descendant(of: miniPlayer, matching: find.text('Station One')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('First Track'), findsOneWidget);
+      expect(find.text('Artist'), findsOneWidget);
+
+      native.emitIcy('Band - Track - Live');
+      await tester.pumpAndSettle();
+      expect(find.text('Band - Track - Live'), findsOneWidget);
+
+      await handler.pause();
+      await tester.pumpAndSettle();
+      expect(provider.isPaused, isTrue);
+      expect(find.text('Band - Track - Live'), findsOneWidget);
+      expect(handler.mediaItem.value?.title, 'Station One');
+
+      await tester.tap(find.byTooltip('Закрыть'));
+      await tester.pumpAndSettle();
+      expect(find.text('Band - Track - Live'), findsNothing);
+
+      await handler.play();
+      await tester.pumpAndSettle();
+      expect(provider.currentPlayingId, 'one');
+
+      await provider.playStation(repository.stations.last);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(of: miniPlayer, matching: find.text('Station Two')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Сейчас играет'), findsNothing);
+
+      await handler.stop();
+      await tester.pumpAndSettle();
+      expect(provider.currentStation, isNull);
+      expect(
+        find.descendant(of: miniPlayer, matching: find.text('Station Two')),
+        findsNothing,
+      );
+      expect(find.byTooltip('Закрыть'), findsNothing);
+    },
+  );
+
   testWidgets(
     'late playback failure keeps the selected station available for retry',
     (tester) async {

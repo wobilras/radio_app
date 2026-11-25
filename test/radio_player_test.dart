@@ -16,6 +16,31 @@ class FakeAudioPlayer extends Fake implements AudioPlayer {
   PlayerState state = PlayerState(false, ProcessingState.idle);
   bool disposed = false;
 
+  final icy = StreamController<IcyMetadata?>.broadcast(sync: true);
+  UriAudioSource? _source;
+  PlaybackEvent _event = PlaybackEvent();
+
+  @override
+  PlaybackEvent get playbackEvent => _event;
+
+  @override
+  SequenceState get sequenceState => SequenceState(
+    sequence: [if (_source case final source?) source],
+    currentIndex: 0,
+    shuffleIndices: const [0],
+    shuffleModeEnabled: false,
+    loopMode: LoopMode.off,
+  );
+
+  void emitIcy(String title, {DateTime? date}) {
+    final metadata = IcyMetadata(
+      info: IcyInfo(title: title, url: null),
+      headers: null,
+    );
+    _event = PlaybackEvent(updateTime: date, icyMetadata: metadata);
+    icy.add(metadata);
+  }
+
   @override
   Stream<PlayerState> get playerStateStream async* {
     yield state;
@@ -26,6 +51,9 @@ class FakeAudioPlayer extends Fake implements AudioPlayer {
   Stream<PlayerException> get errorStream => errors.stream;
 
   @override
+  Stream<IcyMetadata?> get icyMetadataStream => icy.stream;
+
+  @override
   Future<Duration?> setUrl(
     String url, {
     Map<String, String>? headers,
@@ -34,6 +62,7 @@ class FakeAudioPlayer extends Fake implements AudioPlayer {
     dynamic tag,
   }) async {
     loaded.add(url);
+    _source = AudioSource.uri(Uri.parse(url), tag: tag);
     if (!loadStarted.isCompleted) loadStarted.complete();
     final gate = loadGate;
     loadGate = null;
@@ -71,10 +100,119 @@ class FakeAudioPlayer extends Fake implements AudioPlayer {
     disposed = true;
     await states.close();
     await errors.close();
+    await icy.close();
   }
 }
 
 void main() {
+  test(
+    'ICY is retained on pause and cleared for a replacement source',
+    () async {
+      final player = FakeAudioPlayer();
+      final service = AudioPlayerService(playerFactory: () => player);
+      addTearDown(service.dispose);
+      await service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      );
+
+      final titles = <String?>[];
+      final states = service.playbackStream.listen(
+        (state) => titles.add(state.icyTitle),
+      );
+      addTearDown(states.cancel);
+      player.emitIcy('  Artist - Track  ');
+      player.emitIcy('Artist - Track');
+      player.emitIcy('    ');
+      await Future<void>.delayed(Duration.zero);
+      expect(titles, ['Artist - Track']);
+
+      await service.pauseStation('a');
+      expect(service.playback.icyTitle, 'Artist - Track');
+      await service.resumeStation('a');
+
+      final recovered = service.playbackStream.firstWhere(
+        (state) =>
+            state.phase == RadioPlaybackPhase.playing && state.icyTitle == null,
+      );
+      player.errors.add(PlayerException(1, 'failed', null));
+      await recovered;
+      expect(player.loaded.last, 'https://example.test/second');
+      player.emitIcy(
+        'Obsolete track',
+        date: DateTime.now().subtract(const Duration(seconds: 5)),
+      );
+      expect(service.playback.icyTitle, isNull);
+      player.emitIcy('New track');
+      expect(service.playback.icyTitle, 'New track');
+
+      await service.playStation('b', 'https://example.test/other');
+      expect(service.playback.icyTitle, isNull);
+      await service.stop();
+      player.emitIcy('Late track');
+      expect(service.playback.station, isNull);
+      expect(service.playback.icyTitle, isNull);
+    },
+  );
+
+  test('an explicit pause cancels automatic interruption recovery', () async {
+    final player = FakeAudioPlayer();
+    final service = AudioPlayerService(playerFactory: () => player);
+    addTearDown(service.dispose);
+    await service.playStation('a', 'https://example.test/first');
+
+    await service.interrupt(canResume: true);
+    expect(service.playback.phase, RadioPlaybackPhase.paused);
+    await service.endInterruption(canResume: true);
+    await Future<void>.delayed(Duration.zero);
+    expect(service.playback.phase, RadioPlaybackPhase.playing);
+
+    await service.interrupt(canResume: true);
+    await service.pauseStation('a');
+    await service.endInterruption(canResume: true);
+    expect(player.state.playing, isFalse);
+    expect(service.playback.phase, RadioPlaybackPhase.paused);
+  });
+
+  test(
+    'pause during startup cancels the attempt and resume reloads it',
+    () async {
+      const url = 'https://example.test/live';
+      final gate = Completer<void>();
+      final player = FakeAudioPlayer()..loadGate = gate;
+      final service = AudioPlayerService(playerFactory: () => player);
+      addTearDown(service.dispose);
+      final firstPlay = service.playStation('a', url);
+      await player.loadStarted.future;
+      await service.pauseStation('a');
+
+      expect(await firstPlay, isFalse);
+      expect(service.playback.phase, RadioPlaybackPhase.paused);
+      gate.complete();
+      await service.resumeStation('a');
+      expect(player.loaded, [url, url]);
+      expect(service.playback.phase, RadioPlaybackPhase.playing);
+    },
+  );
+
+  test('platform setup failure is observable as a playback failure', () async {
+    final service = AudioPlayerService(
+      configurePlatform: (_) async => throw StateError('setup failed'),
+    );
+    addTearDown(service.dispose);
+
+    await expectLater(
+      service.playStation('a', 'https://example.test/live'),
+      throwsStateError,
+    );
+    expect(service.playback.phase, RadioPlaybackPhase.failed);
+    expect(service.playback.station?.stationuuid, 'a');
+  });
+
   test('falls back to the next source and retains a single player', () async {
     final player = FakeAudioPlayer()..failing.add('https://example.test/first');
     final service = AudioPlayerService(playerFactory: () => player);
