@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:radio_app/data/models/radio_station.dart';
+import 'package:radio_app/data/radio_player.dart';
 import 'package:radio_app/data/repositories/radio_repository.dart';
 import 'package:radio_app/data/storage.dart';
 import 'package:radio_app/presentation/screens/main_screen.dart';
@@ -94,7 +95,43 @@ class FirstReadFailsStorage extends StorageService {
   }
 }
 
+class LateFailureRepository extends FakeRadioRepository
+    implements PlaybackErrors {
+  final failures = StreamController<PlaybackFailure>.broadcast();
+  @override
+  Stream<PlaybackFailure> get playbackFailureStream => failures.stream;
+  @override
+  void dispose() {
+    unawaited(failures.close());
+    super.dispose();
+  }
+}
+
 void main() {
+  testWidgets(
+    'late playback failure keeps the selected station available for retry',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final repository = LateFailureRepository();
+      final provider = RadioProvider(
+        repository: repository,
+        storage: StorageService(),
+      );
+      addTearDown(provider.dispose);
+      await tester.pump();
+      await tester.pump();
+      await provider.playStation(repository.stations.first);
+      await tester.pump();
+      repository.failures.add(const PlaybackFailure('one'));
+      await tester.pump();
+      expect(provider.currentStation?.stationuuid, 'one');
+      expect(provider.currentPlayingId, isNull);
+      expect(provider.playbackFailure, isNotNull);
+      await provider.playbackFailure!.retry();
+      await tester.pump();
+      expect(provider.playbackFailure, isNull);
+    },
+  );
   testWidgets('Expanded player toggles the current favorite', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(

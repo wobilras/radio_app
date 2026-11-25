@@ -21,7 +21,11 @@ class RecordingAudio extends Fake implements AudioPlayerService {
   final played = <String>[];
 
   @override
-  Future<bool> playStation(String id, String url) async {
+  Future<bool> playStation(
+    String id,
+    String url, {
+    List<String>? candidates,
+  }) async {
     played.add(id);
     return true;
   }

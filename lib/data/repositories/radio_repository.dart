@@ -41,8 +41,17 @@ abstract class CacheStatus {
   bool get searchFromCache;
 }
 
+abstract class PlaybackErrors {
+  Stream<PlaybackFailure> get playbackFailureStream;
+}
+
 class RadioRepositoryImpl
-    implements RadioRepository, CancelableSearch, CountryCatalog, CacheStatus {
+    implements
+        RadioRepository,
+        CancelableSearch,
+        CountryCatalog,
+        CacheStatus,
+        PlaybackErrors {
   RadioRepositoryImpl({
     RadioBrowserService? browserService,
     AudioPlayerService? audioService,
@@ -154,8 +163,9 @@ class RadioRepositoryImpl
     final entries = _playlistEntries[code] ?? const <PlaylistEntry>[];
     final result = <StreamCandidate>[];
     final seen = <String>{};
+    final stationId = station.stationuuid.toLowerCase();
     for (final entry in entries) {
-      final matchedId = entry.stationId == station.stationuuid.toLowerCase();
+      final matchedId = entry.stationId == stationId;
       final sameUrl =
           entry.stationId == null &&
           _normalizedUrl(entry.url) == _normalizedUrl(station.url) &&
@@ -195,6 +205,10 @@ class RadioRepositoryImpl
   @override
   Stream<String?> get currentStationStream =>
       _audioService.currentStationStream;
+
+  @override
+  Stream<PlaybackFailure> get playbackFailureStream =>
+      _audioService.playbackFailureStream;
 
   @override
   String? get currentStationId => _audioService.currentStationId;
@@ -374,7 +388,14 @@ class RadioRepositoryImpl
   @override
   Future<void> playStation(RadioStation station) async {
     final id = station.stationuuid;
-    final started = await _audioService.playStation(id, station.url);
+    final candidates = candidatesForStation(station)
+        .map((candidate) => candidate.url)
+        .toList();
+    final started = await _audioService.playStation(
+      id,
+      station.url,
+      candidates: candidates,
+    );
     if (started && !id.startsWith('fallback-')) {
       unawaited(_browserService.registerStationClick(id));
     }

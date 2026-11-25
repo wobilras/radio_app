@@ -45,6 +45,7 @@ class RadioProvider extends ChangeNotifier {
   int _searchRequest = 0;
   final TextEditingController _searchController = TextEditingController();
   StreamSubscription? _currentStationSubscription;
+  StreamSubscription? _playbackFailureSubscription;
   Timer? _searchDebounceTimer;
 
   List<RadioStation> get stations => List.unmodifiable(_stations);
@@ -97,6 +98,24 @@ class RadioProvider extends ChangeNotifier {
       }
       _publish();
     });
+    final repository = _repository;
+    if (repository is PlaybackErrors) {
+      _playbackFailureSubscription = (repository as PlaybackErrors)
+          .playbackFailureStream
+          .listen((failure) {
+            final station = _currentStation;
+            if (!_disposed &&
+                station != null &&
+                station.stationuuid == failure.stationId) {
+              _currentPlayingId = null;
+              _playbackFailure = (
+                message: 'Не удалось воспроизвести станцию.',
+                retry: () => _startPlayback(station),
+              );
+              _publish();
+            }
+          });
+    }
     unawaited(_initialize());
   }
 
@@ -405,6 +424,7 @@ class RadioProvider extends ChangeNotifier {
 
   Future<void> _startPlayback(RadioStation station) {
     _currentStation = station;
+    _currentPlayingId = null;
     _paused = false;
     _publish();
     return _runPlayback(
@@ -515,6 +535,7 @@ class RadioProvider extends ChangeNotifier {
     _disposed = true;
     _searchDebounceTimer?.cancel();
     _currentStationSubscription?.cancel();
+    _playbackFailureSubscription?.cancel();
     _searchController.dispose();
     _repository.dispose();
     super.dispose();

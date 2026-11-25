@@ -1,180 +1,332 @@
 import 'dart:async';
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart';
 import 'package:radio_app/data/radio_player.dart';
 
 class FakeAudioPlayer extends Fake implements AudioPlayer {
-  final states = StreamController<PlayerState>.broadcast();
-  final logs = StreamController<String>.broadcast();
-  final events = StreamController<AudioEvent>.broadcast();
-  int resumes = 0;
+  final states = StreamController<PlayerState>.broadcast(sync: true);
+  final errors = StreamController<PlayerException>.broadcast(sync: true);
+  final loaded = <String>[];
+  final failing = <String>{};
+  Completer<void>? loadGate;
+  Completer<void>? stopGate;
+  final loadStarted = Completer<void>();
+  final stopStarted = Completer<void>();
+  PlayerState state = PlayerState(false, ProcessingState.idle);
   bool disposed = false;
-  int stateSubscriptions = 0;
-  final played = <String>[];
-  final started = Completer<void>();
-  Completer<void>? playGate;
-  PlayerState _state = PlayerState.stopped;
 
   @override
-  PlayerState get state => _state;
+  Stream<PlayerState> get playerStateStream async* {
+    yield state;
+    yield* states.stream;
+  }
 
   @override
-  Source? get source => played.isEmpty ? null : UrlSource(played.last);
+  Stream<PlayerException> get errorStream => errors.stream;
 
-  void emit(PlayerState state) {
-    _state = state;
+  @override
+  Future<Duration?> setUrl(
+    String url, {
+    Map<String, String>? headers,
+    Duration? initialPosition,
+    bool preload = true,
+    dynamic tag,
+  }) async {
+    loaded.add(url);
+    if (!loadStarted.isCompleted) loadStarted.complete();
+    final gate = loadGate;
+    loadGate = null;
+    if (gate != null) await gate.future;
+    if (failing.contains(url)) throw StateError('failed');
+    state = PlayerState(false, ProcessingState.ready);
+    states.add(state);
+    return null;
+  }
+
+  @override
+  Future<void> play() async {
+    state = PlayerState(true, ProcessingState.ready);
     states.add(state);
   }
 
   @override
-  Future<void> setSource(Source source) async {
-    played.add((source as UrlSource).url);
-    if (!started.isCompleted) started.complete();
-    await playGate?.future;
+  Future<void> pause() async {
+    state = PlayerState(false, ProcessingState.ready);
+    states.add(state);
   }
 
   @override
-  Stream<AudioEvent> get eventStream => events.stream;
-
-  @override
-  Future<void> resume() async {
-    resumes++;
-    emit(PlayerState.playing);
+  Future<void> stop() async {
+    if (!stopStarted.isCompleted) stopStarted.complete();
+    final gate = stopGate;
+    stopGate = null;
+    if (gate != null) await gate.future;
+    state = PlayerState(false, ProcessingState.idle);
+    states.add(state);
   }
-
-  @override
-  Future<void> stop() async => emit(PlayerState.stopped);
-
-  @override
-  Future<void> pause() async => emit(PlayerState.paused);
-
-  @override
-  Stream<PlayerState> get onPlayerStateChanged {
-    stateSubscriptions++;
-    return states.stream;
-  }
-
-  @override
-  Stream<String> get onLog => logs.stream;
 
   @override
   Future<void> dispose() async {
-    expect(states.hasListener, isFalse);
-    expect(logs.hasListener, isFalse);
-    expect(events.hasListener, isFalse);
-    _state = PlayerState.stopped;
-    await events.close();
-    await states.close();
-    await logs.close();
     disposed = true;
+    await states.close();
+    await errors.close();
   }
 }
 
 void main() {
-  test('pause and resume retain the current source', () async {
-    final player = FakeAudioPlayer();
+  test('falls back to the next source and retains a single player', () async {
+    final player = FakeAudioPlayer()..failing.add('https://example.test/first');
     final service = AudioPlayerService(playerFactory: () => player);
-    await service.initialize();
-    await service.playStation('a', 'https://example.test/a');
-    await service.pauseStation('a');
-    expect(player.state, PlayerState.paused);
+    expect(
+      await service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      ),
+      isTrue,
+    );
+    expect(player.loaded, [
+      'https://example.test/first',
+      'https://example.test/second',
+    ]);
     expect(service.currentStationId, 'a');
+    await service.pauseStation('a');
+    expect(player.state.playing, isFalse);
     await service.resumeStation('a');
-    expect(player.state, PlayerState.playing);
-    expect(player.played, ['https://example.test/a']);
+    expect(player.state.playing, isTrue);
+    await service.dispose();
+    expect(player.disposed, isTrue);
+  });
+
+  test('reports an error once all candidates fail', () async {
+    final player = FakeAudioPlayer()
+      ..failing.addAll([
+        'https://example.test/first',
+        'https://example.test/second',
+      ]);
+    final service = AudioPlayerService(playerFactory: () => player);
+    await expectLater(
+      service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      ),
+      throwsStateError,
+    );
+    expect(player.loaded, hasLength(2));
     await service.dispose();
   });
-  test('each service owns its player and subscribes once', () async {
-    for (var i = 0; i < 2; i++) {
+
+  test(
+    'stop supersedes a pending source without publishing a station',
+    () async {
+      final gate = Completer<void>();
+      final player = FakeAudioPlayer()..loadGate = gate;
+      final service = AudioPlayerService(playerFactory: () => player);
+      final play = service.playStation('a', 'https://example.test/a');
+      await player.loadStarted.future;
+      await service.stop();
+      expect(await play, isFalse);
+      expect(service.currentStationId, isNull);
+      gate.complete();
+      await Future<void>.delayed(Duration.zero);
+      await service.dispose();
+    },
+  );
+
+  test(
+    'new station starts while the previous source is still loading',
+    () async {
+      final gate = Completer<void>();
+      final player = FakeAudioPlayer()..loadGate = gate;
+      final service = AudioPlayerService(playerFactory: () => player);
+      final first = service.playStation('a', 'https://example.test/a');
+      await player.loadStarted.future;
+      expect(await service.playStation('b', 'https://example.test/b'), isTrue);
+      gate.complete();
+      expect(await first, isFalse);
+      expect(service.currentStationId, 'b');
+      await service.dispose();
+    },
+  );
+
+  test('new station waits for an earlier stop to finish', () async {
+    final gate = Completer<void>();
+    final player = FakeAudioPlayer()
+      ..failing.add('https://example.test/a')
+      ..stopGate = gate;
+    final service = AudioPlayerService(playerFactory: () => player);
+    final first = service.playStation('a', 'https://example.test/a');
+    await player.stopStarted.future;
+    final second = service.playStation('b', 'https://example.test/b');
+    await Future<void>.delayed(Duration.zero);
+    expect(player.loaded, ['https://example.test/a']);
+    gate.complete();
+    expect(await first, isFalse);
+    expect(await second, isTrue);
+    expect(player.state.playing, isTrue);
+    await service.dispose();
+  });
+
+  test(
+    'late error advances to the next source and emits one final failure',
+    () async {
+      final player = FakeAudioPlayer()
+        ..failing.add('https://example.test/second');
+      final service = AudioPlayerService(playerFactory: () => player);
+      final failure = service.playbackFailureStream.first;
+      final events = <String?>[];
+      final subscription = service.currentStationStream.listen(events.add);
+      await service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      );
+      player.errors.add(PlayerException(1, 'failed', null));
+      expect((await failure).stationId, 'a');
+      expect(player.loaded, [
+        'https://example.test/first',
+        'https://example.test/second',
+      ]);
+      player.failing.clear();
+      await service.playStation('a', 'https://example.test/first');
+      await Future<void>.delayed(Duration.zero);
+      expect(events, ['a', 'a']);
+      await subscription.cancel();
+      await service.dispose();
+    },
+  );
+
+  test(
+    'short buffering does not switch streams, prolonged buffering does',
+    () async {
+      final player = FakeAudioPlayer();
+      final service = AudioPlayerService(
+        playerFactory: () => player,
+        bufferTimeout: const Duration(milliseconds: 40),
+      );
+      await service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      );
+      player.states.add(PlayerState(false, ProcessingState.buffering));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      player.states.add(PlayerState(true, ProcessingState.ready));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(player.loaded, ['https://example.test/first']);
+      player.states.add(PlayerState(false, ProcessingState.buffering));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(player.loaded, [
+        'https://example.test/first',
+        'https://example.test/second',
+      ]);
+      await service.dispose();
+    },
+  );
+
+  test('a stalled source times out and tries the next candidate', () async {
+    final gate = Completer<void>();
+    final player = FakeAudioPlayer()..loadGate = gate;
+    final service = AudioPlayerService(
+      playerFactory: () => player,
+      startTimeout: const Duration(milliseconds: 30),
+    );
+    expect(
+      await service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      ),
+      isTrue,
+    );
+    expect(player.loaded, [
+      'https://example.test/first',
+      'https://example.test/second',
+    ]);
+    gate.complete();
+    await Future<void>.delayed(Duration.zero);
+    await service.dispose();
+  });
+
+  test(
+    'an error during source loading advances to the next candidate',
+    () async {
+      final gate = Completer<void>();
+      final player = FakeAudioPlayer()..loadGate = gate;
+      final service = AudioPlayerService(playerFactory: () => player);
+      final play = service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      );
+      await player.loadStarted.future;
+      player.errors.add(PlayerException(1, 'failed', null));
+      gate.complete();
+      expect(await play, isTrue);
+      expect(player.loaded, [
+        'https://example.test/first',
+        'https://example.test/second',
+      ]);
+      await service.dispose();
+    },
+  );
+
+  test(
+    'late error switches to the next source without losing the station',
+    () async {
       final player = FakeAudioPlayer();
       final service = AudioPlayerService(playerFactory: () => player);
-      await service.initialize();
-      await service.initialize();
-      expect(player.stateSubscriptions, 1);
-      await service.dispose();
-      expect(player.disposed, isTrue);
-    }
-  });
-
-  test(
-    'Stop supersedes a pending play without publishing the station',
-    () async {
-      final player = FakeAudioPlayer()..playGate = Completer<void>();
-      final service = AudioPlayerService(playerFactory: () => player);
-      await service.initialize();
-      final ids = <String?>[];
-      service.currentStationStream.listen(ids.add);
-      final play = service.playStation('a', 'https://example.test/a');
-      await player.started.future;
-      final stop = service.stop();
-      player.playGate!.complete();
-      await Future.wait([play, stop]);
-      expect(player.state, PlayerState.stopped);
-      expect(player.resumes, 0);
-      expect(ids, isNot(contains('a')));
-      expect(service.currentStationId, isNull);
+      await service.playStation(
+        'a',
+        'https://example.test/first',
+        candidates: [
+          'https://example.test/first',
+          'https://example.test/second',
+        ],
+      );
+      player.errors.add(PlayerException(1, 'failed', null));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(player.loaded, [
+        'https://example.test/first',
+        'https://example.test/second',
+      ]);
+      expect(service.currentStationId, 'a');
       await service.dispose();
     },
   );
 
-  test('Latest selection wins and completion clears the station', () async {
+  test('an error while paused does not start the next stream', () async {
     final player = FakeAudioPlayer();
     final service = AudioPlayerService(playerFactory: () => player);
-    await service.initialize();
-    await Future.wait([
-      service.playStation('a', 'https://example.test/a'),
-      service.playStation('b', 'https://example.test/b'),
-    ]);
-    expect(player.played, ['https://example.test/b']);
-    expect(service.currentStationId, 'b');
-    player.emit(PlayerState.completed);
+    await service.playStation(
+      'a',
+      'https://example.test/first',
+      candidates: ['https://example.test/first', 'https://example.test/second'],
+    );
+    await service.pauseStation('a');
+    player.errors.add(PlayerException(1, 'failed', null));
     await Future<void>.delayed(Duration.zero);
-    expect(service.currentStationId, isNull);
+    expect(player.loaded, ['https://example.test/first']);
     await service.dispose();
   });
-
-  test('playback diagnostics do not forward plugin URLs', () async {
-    const url = 'https://example.test/stream?token=fake-test-only';
-    final printed = <String>[];
-    final player = FakeAudioPlayer();
-    await runZoned(
-      () async {
-        final service = AudioPlayerService(playerFactory: () => player);
-        await service.initialize();
-        await service.playStation('a', url);
-        player.logs.add('Plugin source: $url');
-        AudioLogger.error(AudioPlayerException(player));
-        await Future<void>.delayed(Duration.zero);
-        await service.dispose();
-      },
-      zoneSpecification: ZoneSpecification(
-        print: (_, _, _, text) => printed.add(text),
-      ),
-    );
-    expect(printed.join(), isNot(contains('fake-test-only')));
-  });
-
-  test(
-    'Only the active player can update state after switching stations',
-    () async {
-      final first = FakeAudioPlayer();
-      final second = FakeAudioPlayer();
-      final players = [first, second].iterator;
-      final service = AudioPlayerService(
-        playerFactory: () {
-          players.moveNext();
-          return players.current;
-        },
-      );
-      expect(await service.playStation('a', 'https://example.test/a'), isTrue);
-      expect(await service.playStation('b', 'https://example.test/b'), isTrue);
-      expect(first.disposed, isTrue);
-      expect(service.currentStationId, 'b');
-      second.events.addError(StateError('native error'));
-      await Future<void>.delayed(Duration.zero);
-      expect(service.currentStationId, isNull);
-      await service.dispose();
-    },
-  );
 }

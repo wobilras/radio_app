@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:radio_app/data/github_playlist.dart';
 import 'package:radio_app/data/storage.dart';
 import 'package:radio_app/data/radio_browser.dart';
+import 'package:radio_app/data/radio_player.dart';
 import 'package:radio_app/data/models/radio_station.dart';
 import 'package:radio_app/data/repositories/radio_repository.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -46,6 +49,24 @@ class FakeBrowser extends Fake implements RadioBrowserService {
   }) async => null;
   @override
   void dispose() {}
+  @override
+  Future<void> registerStationClick(String stationUuid) async {}
+}
+
+class RecordingPlayback extends Fake implements AudioPlayerService {
+  List<String>? urls;
+  @override
+  Future<bool> playStation(
+    String stationId,
+    String streamUrl, {
+    List<String>? candidates,
+  }) async {
+    urls = candidates;
+    return true;
+  }
+
+  @override
+  Future<void> dispose() async {}
 }
 
 class BlockingAdapter implements HttpClientAdapter {
@@ -213,6 +234,25 @@ https://station.example/live
     expect((await service.load('RU')).single.stationId, uuid);
   });
 
+  test('passes the catalog stream unchanged on Windows', () async {
+    final station = RadioStation(
+      stationuuid: uuid,
+      name: 'Station',
+      url: 'https://radio.example.com/live',
+    );
+    final playback = RecordingPlayback();
+    final repository = RadioRepositoryImpl(
+      browserService: FakeBrowser(station),
+      audioService: playback,
+    );
+    addTearDown(repository.dispose);
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    await repository.playStation(station);
+    expect(playback.urls, [station.url]);
+  });
+
   test('repository enriches matching UUID without delaying catalog', () async {
     SharedPreferences.setMockInitialValues({});
     final station = RadioStation(
@@ -225,9 +265,11 @@ https://station.example/live
       dio: Dio()..httpClientAdapter = PlaylistAdapter(playlist),
       storage: StorageService(),
     );
+    final playback = RecordingPlayback();
     final repository = RadioRepositoryImpl(
       browserService: FakeBrowser(station),
       playlistService: service,
+      audioService: playback,
     );
     repository.setCountryCode('RU');
     expect((await repository.getRadioStations()).single, station);
@@ -240,6 +282,11 @@ https://station.example/live
     }
     final candidates = repository.candidatesForStation(station);
     expect(candidates.map((candidate) => candidate.url), [
+      'https://radio.example.com/live?token=one',
+      station.url,
+    ]);
+    await repository.playStation(station);
+    expect(playback.urls, [
       'https://radio.example.com/live?token=one',
       station.url,
     ]);
