@@ -560,6 +560,184 @@ void main() {
   );
 
   testWidgets(
+    'Favorites search filters immediately and keeps station actions available',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final searches = <String>[];
+      final repository = FakeRadioRepository()
+        ..onSearch = (query) async {
+          searches.add(query);
+          return [];
+        };
+      final jazz = RadioStation(
+        stationuuid: 'jazz',
+        name: 'Nord Jazz',
+        url: 'https://example.test/jazz',
+        countrycode: 'DE',
+      );
+      final storage = StorageService();
+      await storage.toggleFavorite(repository.stations.first);
+      await storage.toggleFavorite(jazz);
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) =>
+              RadioProvider(repository: repository, storage: storage),
+          child: const MaterialApp(home: MainScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Избранное'));
+      await tester.pumpAndSettle();
+
+      final input = find.byType(TextField);
+      final jazzTile = find.byKey(const ValueKey('jazz'));
+      final firstTile = find.byKey(const ValueKey('one'));
+      expect(find.text('Поиск в избранном…'), findsOneWidget);
+      expect(firstTile, findsOneWidget);
+      expect(jazzTile, findsOneWidget);
+      await tester.tap(input);
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.enterText(input, '  jAzZ  ');
+      await tester.pump();
+      expect(firstTile, findsNothing);
+      expect(jazzTile, findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.clear));
+      await tester.pump();
+      expect(firstTile, findsOneWidget);
+      expect(jazzTile, findsOneWidget);
+      expect(
+        tester.getTopLeft(firstTile).dx,
+        lessThan(tester.getTopLeft(jazzTile).dx),
+      );
+
+      await tester.enterText(input, 'jazz');
+      await tester.pumpAndSettle();
+      await tester.tap(jazzTile);
+      await tester.pumpAndSettle();
+      expect(repository.currentStationId, 'jazz');
+      await tester.tap(
+        find.descendant(of: jazzTile, matching: find.byIcon(Icons.favorite)),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text('В избранном по запросу «jazz» ничего не найдено'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Добавьте станции в избранное'), findsNothing);
+      await tester.tap(find.text('Очистить поиск'));
+      await tester.pumpAndSettle();
+      expect(firstTile, findsOneWidget);
+      expect(jazzTile, findsNothing);
+
+      await tester.tap(
+        find.descendant(of: firstTile, matching: find.byIcon(Icons.favorite)),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(input, 'jazz');
+      await tester.pumpAndSettle();
+      expect(find.text('Нет избранных станций'), findsOneWidget);
+      expect(
+        find.textContaining('Добавьте станции в избранное'),
+        findsOneWidget,
+      );
+      expect(searches, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Switching tabs cancels pending catalog search and clears both scopes',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final searches = <String>[];
+      final repository = FakeRadioRepository()
+        ..onSearch = (query) async {
+          searches.add(query);
+          return [];
+        };
+      final storage = StorageService();
+      await storage.toggleFavorite(repository.stations.last);
+      final provider = RadioProvider(repository: repository, storage: storage);
+      addTearDown(provider.dispose);
+      await tester.pump();
+      final input = provider.searchController;
+
+      input.text = 'one';
+      await tester.pump(const Duration(milliseconds: 200));
+      provider.setCurrentTab(TabType.favorites);
+      expect(input.text, isEmpty);
+      input.text = 'two';
+      provider.setCurrentTab(TabType.favorites);
+      expect(input.text, 'two');
+      expect(provider.filteredStations.single.stationuuid, 'two');
+      expect(provider.isSearching, isFalse);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(searches, isEmpty);
+
+      await storage.toggleFavorite(
+        RadioStation(
+          stationuuid: 'regional-two',
+          name: 'Station Two Region',
+          url: 'https://example.test/regional-two',
+        ),
+      );
+      await provider.reloadActive();
+      expect(provider.favoriteStations, hasLength(2));
+      expect(input.text, 'two');
+      expect(provider.filteredStations.map((item) => item.stationuuid), [
+        'two',
+        'regional-two',
+      ]);
+      provider.setCurrentTab(TabType.stations);
+      expect(input.text, isEmpty);
+      expect(provider.filteredStations, hasLength(2));
+
+      input.text = '   ';
+      final changes = <TabType>[];
+      provider.addListener(() => changes.add(provider.currentTab));
+      provider.setCurrentTab(TabType.favorites);
+      expect(input.text, isEmpty);
+      expect(changes, [TabType.favorites]);
+
+      provider.setCurrentTab(TabType.stations);
+      input.text = 'two';
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(searches, ['two']);
+    },
+  );
+
+  testWidgets('A favorites query applies when saved stations finish loading', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final startup = Completer<void>();
+    final searches = <String>[];
+    final repository = FakeRadioRepository()
+      ..startup = startup
+      ..onSearch = (query) async {
+        searches.add(query);
+        return [];
+      };
+    final storage = StorageService();
+    await storage.toggleFavorite(repository.stations.first);
+    await storage.toggleFavorite(repository.stations.last);
+    final provider = RadioProvider(repository: repository, storage: storage);
+    addTearDown(provider.dispose);
+    provider.setCurrentTab(TabType.favorites);
+    provider.searchController.text = 'two';
+    expect(provider.filteredStations, isEmpty);
+
+    startup.complete();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(provider.searchQuery, 'two');
+    expect(provider.filteredStations.single.stationuuid, 'two');
+    expect(provider.isSearching, isFalse);
+    expect(searches, isEmpty);
+  });
+
+  testWidgets(
     'Search ignores caret changes and results from an earlier identical query',
     (tester) async {
       SharedPreferences.setMockInitialValues({});
@@ -666,6 +844,7 @@ void main() {
       await tester.pump();
       expect(provider.isLoading, isFalse);
       expect(provider.searchQuery, isEmpty);
+      expect(provider.searchResults, isEmpty);
       expect(provider.filteredStations.single.stationuuid, 'two');
       await provider.reloadActive();
       expect(repository.catalogLoads, 1);

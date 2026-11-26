@@ -89,7 +89,15 @@ class RadioProvider extends ChangeNotifier {
       (_searchQuery.isEmpty ? _catalogFromCache : _searchFromCache);
 
   List<RadioStation> get filteredStations {
-    if (_currentTab == TabType.favorites) return favoriteStations;
+    if (_currentTab == TabType.favorites) {
+      final query = _searchQuery.toLowerCase();
+      if (query.isEmpty) return favoriteStations;
+      return List.unmodifiable(
+        _favoriteStations.where(
+          (station) => station.name.toLowerCase().contains(query),
+        ),
+      );
+    }
     return _searchQuery.isEmpty ? stations : searchResults;
   }
 
@@ -191,7 +199,9 @@ class RadioProvider extends ChangeNotifier {
       }
       _countryReady = true;
       _publish();
-      if (_searchQuery.isNotEmpty) unawaited(reloadActive());
+      if (_currentTab == TabType.stations && _searchQuery.isNotEmpty) {
+        unawaited(reloadActive());
+      }
       await loadStations();
     } catch (_) {
       _catalogError = 'Не удалось запустить радио.';
@@ -227,24 +237,32 @@ class RadioProvider extends ChangeNotifier {
   void _onSearchChanged() {
     final query = _searchController.text.trim();
     if (_searchQuery == query) return;
+    _searchQuery = query;
 
+    if (_currentTab == TabType.stations) {
+      _resetCatalogSearch();
+      _isSearching = query.isNotEmpty;
+      if (_isSearching && _countryReady) {
+        final request = _searchRequest;
+        _searchDebounceTimer = Timer(const Duration(milliseconds: 500), () {
+          unawaited(_performSearch(query, request));
+        });
+      }
+    }
+    _publish();
+  }
+
+  void _resetCatalogSearch() {
     final repository = _repository;
     if (repository is CancelableSearch) {
       (repository as CancelableSearch).cancelSearch();
     }
     _searchDebounceTimer?.cancel();
-    final request = ++_searchRequest;
-    _searchQuery = query;
+    _searchRequest++;
     _searchError = null;
     _searchResults = [];
     _searchFromCache = false;
-    _isSearching = query.isNotEmpty;
-    _publish();
-    if (query.isNotEmpty && _countryReady) {
-      _searchDebounceTimer = Timer(const Duration(milliseconds: 500), () {
-        unawaited(_performSearch(query, request));
-      });
-    }
+    _isSearching = false;
   }
 
   Future<List<RadioCountry>> loadCountries() async {
@@ -325,14 +343,12 @@ class RadioProvider extends ChangeNotifier {
   }
 
   void setCurrentTab(TabType tab) {
-    if (_currentTab != tab) {
-      _currentTab = tab;
-      if (tab == TabType.favorites && _searchController.text.isNotEmpty) {
-        clearSearch();
-      } else {
-        _publish();
-      }
-    }
+    if (_currentTab == tab) return;
+    if (_currentTab == TabType.stations) _resetCatalogSearch();
+    _currentTab = tab;
+    _searchQuery = '';
+    clearSearch();
+    _publish();
   }
 
   void clearSearch() => _searchController.clear();

@@ -160,14 +160,18 @@ class _EmptyStations extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final query = provider.searchQuery;
-    final searching = query.isNotEmpty;
     final favorites = provider.currentTab == TabType.favorites;
+    final emptyFavorites = favorites && provider.favoriteStations.isEmpty;
+    final searching = query.isNotEmpty && !emptyFavorites;
     final error = provider.catalogError;
     final icon = searching
         ? Icons.search_off
         : (favorites ? Icons.favorite_border : Icons.radio);
+    final noMatches = favorites
+        ? 'В избранном по запросу «$query» ничего не найдено'
+        : 'По запросу "$query" ничего не найдено';
     final message = searching
-        ? 'По запросу "$query" ничего не найдено'
+        ? noMatches
         : (favorites ? 'Нет избранных станций' : 'Нет доступных станций');
 
     return Center(
@@ -180,7 +184,7 @@ class _EmptyStations extends StatelessWidget {
               Icon(icon, size: 64, color: Colors.grey[400]),
               const SizedBox(height: 16),
               Text(message, textAlign: TextAlign.center),
-              if (favorites)
+              if (emptyFavorites)
                 const Text(
                   'Добавьте станции в избранное, нажав на иконку сердца',
                   textAlign: TextAlign.center,

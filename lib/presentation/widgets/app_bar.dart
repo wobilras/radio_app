@@ -77,19 +77,16 @@ class _MainAppBarState extends State<MainAppBar> {
                         ],
                       ),
                       child: Listener(
-                        onPointerDown: (_) {
-                          if (widget.currentTab == TabType.stations) {
-                            _searchFocus.requestFocus();
-                          }
-                        },
+                        onPointerDown: (_) => _searchFocus.requestFocus(),
                         child: ValueListenableBuilder<TextEditingValue>(
                           valueListenable: widget.searchController,
                           builder: (context, value, _) => TextField(
                             controller: widget.searchController,
                             focusNode: _searchFocus,
-                            enabled: widget.currentTab == TabType.stations,
                             decoration: InputDecoration(
-                              hintText: 'Поиск радиостанций...',
+                              hintText: widget.currentTab == TabType.favorites
+                                  ? 'Поиск в избранном…'
+                                  : 'Поиск радиостанций...',
                               hintStyle: TextStyle(
                                 color: Colors.grey[500],
                                 fontSize: 16,
