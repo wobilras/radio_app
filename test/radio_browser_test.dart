@@ -4,35 +4,31 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:radio_app/data/radio_browser.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Adapter implements HttpClientAdapter {
-  _Adapter(this.client);
-  final http.Client client;
+  _Adapter(this.respond);
+
+  final FutureOr<ResponseBody> Function(RequestOptions) respond;
+
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
     Stream<Uint8List>? stream,
     Future<void>? cancelFuture,
-  ) async {
-    final request = http.Request(options.method, options.uri);
-    final response = await client.send(request);
-    return ResponseBody.fromBytes(
-      await response.stream.toBytes(),
-      response.statusCode,
-    );
-  }
+  ) async => respond(options);
 
   @override
-  void close({bool force = false}) => client.close();
+  void close({bool force = false}) {}
 }
 
-Dio makeDio(http.Client client) => Dio()..httpClientAdapter = _Adapter(client);
+Dio makeDio(FutureOr<ResponseBody> Function(RequestOptions) respond) {
+  final dio = Dio()..httpClientAdapter = _Adapter(respond);
+  addTearDown(dio.close);
+  return dio;
+}
 
 void main() {
   final mirrors = [
@@ -46,18 +42,16 @@ void main() {
       final requests = <Uri>[];
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        dio: makeDio(
-          MockClient((request) async {
-            requests.add(request.url);
-            return request.url.host == mirrors.first.host
-                ? http.Response('', 503)
-                : http.Response('[]', 200);
-          }),
-        ),
+        dio: makeDio((request) async {
+          requests.add(request.uri);
+          return request.uri.host == mirrors.first.host
+              ? ResponseBody.fromString('', 503)
+              : ResponseBody.fromString('[]', 200);
+        }),
       );
       addTearDown(browser.dispose);
       await browser.searchStations(name: 'jazz & blues');
-      await browser.getPopularStations();
+      await browser.getStationsByCountry('RU');
       expect(requests.map((uri) => uri.host), [
         mirrors.first.host,
         mirrors.last.host,
@@ -74,22 +68,20 @@ void main() {
       var status = 400;
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        dio: makeDio(
-          MockClient((_) async {
-            calls++;
-            return http.Response('', status);
-          }),
-        ),
+        dio: makeDio((_) async {
+          calls++;
+          return ResponseBody.fromString('', status);
+        }),
       );
       addTearDown(browser.dispose);
       await expectLater(
-        browser.getPopularStations(),
+        browser.getStationsByCountry('RU'),
         throwsA(isA<DioException>()),
       );
       expect(calls, 1);
       status = 503;
       await expectLater(
-        browser.getPopularStations(),
+        browser.getStationsByCountry('RU'),
         throwsA(isA<DioException>()),
       );
       expect(calls, 3);
@@ -101,15 +93,13 @@ void main() {
     final browser = RadioBrowserService(
       mirrors: mirrors,
       attemptTimeout: const Duration(milliseconds: 10),
-      dio: makeDio(
-        MockClient((_) async {
-          if (++calls == 1) return Completer<http.Response>().future;
-          return http.Response('[]', 200);
-        }),
-      ),
+      dio: makeDio((_) async {
+        if (++calls == 1) return Completer<ResponseBody>().future;
+        return ResponseBody.fromString('[]', 200);
+      }),
     );
     addTearDown(browser.dispose);
-    expect(await browser.getPopularStations(), isEmpty);
+    expect(await browser.getStationsByCountry('RU'), isEmpty);
     expect(calls, 2);
   });
 
@@ -126,23 +116,21 @@ void main() {
       final browser = RadioBrowserService(
         mirrors: mirrors,
         dio: makeDio(
-          MockClient(
-            (_) async => http.Response.bytes(
-              utf8.encode(
-                jsonEncode([
-                  42,
-                  {...entry, 'stationuuid': ''},
-                  entry,
-                  entry,
-                ]),
-              ),
-              200,
+          (_) async => ResponseBody.fromBytes(
+            utf8.encode(
+              jsonEncode([
+                42,
+                {...entry, 'stationuuid': ''},
+                entry,
+                entry,
+              ]),
             ),
+            200,
           ),
         ),
       );
       addTearDown(browser.dispose);
-      final result = (await browser.getPopularStations()).single;
+      final result = (await browser.getStationsByCountry('RU')).single;
       expect(result.name, '\u0420\u0430\u0434\u0438\u043e');
       expect(result.url, entry['url']);
       expect(result.bitrate, 128);
@@ -155,15 +143,16 @@ void main() {
       var requests = 0;
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        dio: makeDio(
-          MockClient((_) async {
-            requests++;
-            return http.Response('{}', 200);
-          }),
-        ),
+        dio: makeDio((_) async {
+          requests++;
+          return ResponseBody.fromString('{}', 200);
+        }),
       );
       addTearDown(browser.dispose);
-      await expectLater(browser.getPopularStations(), throwsFormatException);
+      await expectLater(
+        browser.getStationsByCountry('RU'),
+        throwsFormatException,
+      );
       expect(requests, 1);
     },
   );
@@ -174,19 +163,17 @@ void main() {
       var requests = 0;
       final browser = RadioBrowserService(
         mirrors: mirrors,
-        dio: makeDio(
-          MockClient((request) async {
-            requests++;
-            if (request.url.host == mirrors.first.host ||
-                request.url.pathSegments.contains('url')) {
-              throw const HandshakeException('test TLS failure');
-            }
-            return http.Response('[]', 200);
-          }),
-        ),
+        dio: makeDio((request) async {
+          requests++;
+          if (request.uri.host == mirrors.first.host ||
+              request.uri.pathSegments.contains('url')) {
+            throw const HandshakeException('test TLS failure');
+          }
+          return ResponseBody.fromString('[]', 200);
+        }),
       );
       addTearDown(browser.dispose);
-      expect(await browser.getPopularStations(), isEmpty);
+      expect(await browser.getStationsByCountry('RU'), isEmpty);
       await browser.registerStationClick('a');
       expect(requests, 3);
     },
@@ -196,13 +183,11 @@ void main() {
     var calls = 0;
     final browser = RadioBrowserService(
       mirrors: mirrors,
-      dio: makeDio(
-        MockClient((_) async {
-          calls++;
-          started.complete();
-          return Completer<http.Response>().future;
-        }),
-      ),
+      dio: makeDio((_) async {
+        calls++;
+        started.complete();
+        return Completer<ResponseBody>().future;
+      }),
     );
     addTearDown(browser.dispose);
     final token = CancelToken();
@@ -228,19 +213,17 @@ void main() {
     () async {
       SharedPreferences.setMockInitialValues({});
       final browser = RadioBrowserService(
-        dio: makeDio(
-          MockClient((request) async {
-            expect(request.url.path, '/json/servers');
-            return http.Response(
-              jsonEncode([
-                {'name': 'new.api.radio-browser.info'},
-                {'name': 'evil.example'},
-                {'name': 'good.api.radio-browser.info:443'},
-              ]),
-              200,
-            );
-          }),
-        ),
+        dio: makeDio((request) async {
+          expect(request.uri.path, '/json/servers');
+          return ResponseBody.fromString(
+            jsonEncode([
+              {'name': 'new.api.radio-browser.info'},
+              {'name': 'evil.example'},
+              {'name': 'good.api.radio-browser.info:443'},
+            ]),
+            200,
+          );
+        }),
       );
       addTearDown(browser.dispose);
       await browser.refreshServers();
@@ -251,6 +234,32 @@ void main() {
       expect(prefs.getInt('radio_browser_mirrors_updated'), isNotNull);
     },
   );
+  test('catalog can load while discovery is stalled and then fails', () async {
+    SharedPreferences.setMockInitialValues({});
+    final stalled = Completer<ResponseBody>();
+    var discoveries = 0;
+    final browser = RadioBrowserService(
+      dio: makeDio((request) {
+        if (request.uri.path == '/json/servers') {
+          discoveries++;
+          if (discoveries == 1) return stalled.future;
+          return ResponseBody.fromString('', 503);
+        }
+        expect(request.uri.path, '/json/stations/bycountrycodeexact/DE');
+        return ResponseBody.fromString('[]', 200);
+      }),
+    );
+    addTearDown(browser.dispose);
+
+    expect(await browser.getStationsByCountry('DE'), isEmpty);
+    expect(discoveries, 1);
+    final discovery = browser.refreshServers();
+    stalled.complete(ResponseBody.fromString('', 503));
+    await discovery;
+    expect(discoveries, 2);
+    expect(await browser.getStationsByCountry('DE'), isEmpty);
+  });
+
   test('cached last working mirror is used before defaults', () async {
     SharedPreferences.setMockInitialValues({
       'radio_browser_last_mirror': 'saved.api.radio-browser.info',
@@ -258,15 +267,13 @@ void main() {
     });
     final hosts = <String>[];
     final browser = RadioBrowserService(
-      dio: makeDio(
-        MockClient((request) async {
-          hosts.add(request.url.host);
-          return http.Response('[]', 200);
-        }),
-      ),
+      dio: makeDio((request) async {
+        hosts.add(request.uri.host);
+        return ResponseBody.fromString('[]', 200);
+      }),
     );
     addTearDown(browser.dispose);
-    await browser.getPopularStations();
+    await browser.getStationsByCountry('RU');
     expect(hosts, ['saved.api.radio-browser.info']);
   });
 
@@ -278,8 +285,8 @@ void main() {
       dio: Dio()..httpClientAdapter = adapter,
     );
     addTearDown(browser.dispose);
-    await browser.getPopularStations();
-    await browser.getPopularStations();
+    await browser.getStationsByCountry('RU');
+    await browser.getStationsByCountry('RU');
     calls = adapter.hosts.where((host) => host == mirrors.first.host).length;
     expect(calls, 1);
   });
@@ -287,12 +294,10 @@ void main() {
     final requests = <Uri>[];
     final browser = RadioBrowserService(
       mirrors: mirrors,
-      dio: makeDio(
-        MockClient((request) async {
-          requests.add(request.url);
-          return http.Response('[]', 200);
-        }),
-      ),
+      dio: makeDio((request) async {
+        requests.add(request.uri);
+        return ResponseBody.fromString('[]', 200);
+      }),
     );
     addTearDown(browser.dispose);
     await browser.getStationsByCountry('DE');

@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../data/models/radio_station.dart';
 import '../../providers/radio_provider.dart';
+import 'station_logo.dart';
 
 class MiniPlayer extends StatelessWidget {
   const MiniPlayer({super.key});
@@ -118,9 +119,6 @@ class StationArtwork extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final uri = Uri.tryParse(station.favicon);
-    final valid =
-        uri != null && (uri.scheme == 'https' || uri.scheme == 'http');
     final fallback = Container(
       color: Colors.blue.shade100,
       child: Icon(Icons.radio, color: Colors.blue.shade700, size: size * 0.4),
@@ -129,15 +127,7 @@ class StationArtwork extends StatelessWidget {
       borderRadius: BorderRadius.circular(12),
       child: SizedBox.square(
         dimension: size,
-        child: valid
-            ? Image.network(
-                station.favicon,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => fallback,
-                loadingBuilder: (_, child, progress) =>
-                    progress == null ? child : fallback,
-              )
-            : fallback,
+        child: StationLogo(url: station.favicon, fallback: fallback),
       ),
     );
   }

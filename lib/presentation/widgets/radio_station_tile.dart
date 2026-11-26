@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../data/models/radio_station.dart';
+import 'station_logo.dart';
 
 class RadioStationTile extends StatelessWidget {
   final RadioStation station;
@@ -216,22 +217,8 @@ class RadioStationTile extends StatelessWidget {
     );
   }
 
-  Widget _buildStationImage() {
-    if (station.favicon.isNotEmpty &&
-        (station.favicon.startsWith('http://') ||
-            station.favicon.startsWith('https://'))) {
-      return Image.network(
-        station.favicon,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) => _buildFallbackImage(),
-        loadingBuilder: (context, child, loadingProgress) {
-          if (loadingProgress == null) return child;
-          return _buildFallbackImage();
-        },
-      );
-    }
-    return _buildFallbackImage();
-  }
+  Widget _buildStationImage() =>
+      StationLogo(url: station.favicon, fallback: _buildFallbackImage());
 
   Widget _buildFallbackImage() {
     final colors = [

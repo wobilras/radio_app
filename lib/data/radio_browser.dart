@@ -286,15 +286,6 @@ class RadioBrowserService {
     return stations.values.toList();
   }
 
-  Future<List<RadioStation>> getPopularStations({
-    int limit = 50,
-    CancelToken? cancelToken,
-  }) => _stations(
-    ['json', 'stations', 'topvote'],
-    {'limit': '$limit'},
-    cancelToken: cancelToken,
-  );
-
   Future<List<RadioStation>> getStationsByCountry(
     String code, {
     CancelToken? cancelToken,

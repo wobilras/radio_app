@@ -59,6 +59,44 @@ class OfflineBrowser extends Fake implements RadioBrowserService {
 }
 
 void main() {
+  testWidgets('uses RU without a region and restores the manual choice', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final dispatcher = tester.binding.platformDispatcher;
+    dispatcher.localeTestValue = const Locale('de');
+    addTearDown(dispatcher.clearLocaleTestValue);
+
+    final firstRepository = CountryRepository();
+    final first = RadioProvider(
+      repository: firstRepository,
+      storage: StorageService(),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(first.countryCode, 'RU');
+    firstRepository.requests['RU']!.complete([]);
+    await tester.pump();
+    await first.selectCountry('US');
+    firstRepository.requests['US']!.complete([]);
+    await tester.pump();
+    first.dispose();
+
+    dispatcher.localeTestValue = const Locale('de', 'DE');
+    final nextRepository = CountryRepository();
+    final restarted = RadioProvider(
+      repository: nextRepository,
+      storage: StorageService(),
+    );
+    addTearDown(restarted.dispose);
+    await tester.pump();
+    await tester.pump();
+    expect(restarted.countryCode, 'US');
+    expect(nextRepository.requests.keys, ['US']);
+    nextRepository.requests['US']!.complete([]);
+    await tester.pump();
+  });
+
   testWidgets(
     'first launch uses device region without saving it as a manual choice',
     (tester) async {
