@@ -183,11 +183,8 @@ class _PlayerSheet extends StatelessWidget {
     }
     final media = MediaQuery.of(context);
     final wide = media.size.width >= 600;
-    final height = wide
-        ? (media.size.height * 0.8).clamp(0.0, 560.0)
-        : media.size.height - media.padding.top;
     return SizedBox(
-      height: height,
+      height: wide ? null : media.size.height - media.padding.top,
       child: SafeArea(
         child: SingleChildScrollView(
           child: Column(

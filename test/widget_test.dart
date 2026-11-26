@@ -150,6 +150,64 @@ class SharedPlaybackRepository extends FakeRadioRepository
 }
 
 void main() {
+  testWidgets('wide player grows when long ICY metadata arrives', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(752, 800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    SharedPreferences.setMockInitialValues({});
+    final native = FakeAudioPlayer();
+    final service = AudioPlayerService(playerFactory: () => native);
+    final provider = RadioProvider(
+      repository: SharedPlaybackRepository(service),
+      storage: StorageService(),
+    );
+    addTearDown(provider.dispose);
+
+    const stationName = 'Радио 7 на семи холмах - Настроение счастья';
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: provider,
+        child: const MaterialApp(
+          home: Scaffold(bottomNavigationBar: MiniPlayer()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await provider.playStation(
+      RadioStation(
+        stationuuid: 'radio7',
+        name: stationName,
+        url: 'https://example.test/radio7',
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(stationName));
+    await tester.pumpAndSettle();
+
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.maxScrollExtent, 0);
+
+    native.emitIcy(
+      'Исполнитель с длинным названием - Длинное название композиции '
+      'из нескольких строк, которое приходит из эфира радиостанции',
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Исполнитель с длинным названием').hitTestable(),
+      findsOneWidget,
+    );
+    expect(scrollable.position.maxScrollExtent, 0);
+    expect(find.byTooltip('Пауза').hitTestable(), findsOneWidget);
+
+    tester.view.physicalSize = const Size(752, 500);
+    await tester.pumpAndSettle();
+    expect(scrollable.position.maxScrollExtent, greaterThan(0));
+  });
+
   testWidgets(
     'system playback changes reach the UI and ICY stays in the sheet',
     (tester) async {
