@@ -21,6 +21,7 @@ dependencies:
   just_audio: ^0.10.6
   just_audio_media_kit: ^2.1.0
   media_kit_libs_windows_audio: ^1.0.9
+  flutter_svg: ^2.5.1
 
 
 dev_dependencies:
@@ -32,4 +33,6 @@ dev_dependencies:
 flutter:
 
   uses-material-design: true
+  assets:
+    - assets/station_logos/
 

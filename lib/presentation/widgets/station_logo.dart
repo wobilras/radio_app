@@ -4,20 +4,24 @@ import 'dart:ui' as ui;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+
+import '../../data/models/radio_station.dart';
+import '../../data/station_logo_catalog.dart';
 
 class StationLogo extends StatelessWidget {
-  const StationLogo({super.key, required this.url, required this.fallback});
+  const StationLogo({super.key, required this.station, required this.fallback});
 
-  final String url;
+  final RadioStation station;
   final Widget fallback;
 
   @override
   Widget build(BuildContext context) {
-    final uri = Uri.tryParse(url.trim());
+    final uri = Uri.tryParse(station.favicon.trim());
     if (uri == null ||
         uri.host.isEmpty ||
         (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return fallback;
+      return _bundledLogo();
     }
 
     final ImageProvider<Object> image =
@@ -27,6 +31,28 @@ class StationLogo extends StatelessWidget {
     return Image(
       image: image,
       fit: BoxFit.cover,
+      frameBuilder: (_, child, frame, _) => frame == null ? fallback : child,
+      errorBuilder: (_, _, _) => _bundledLogo(),
+    );
+  }
+
+  Widget _bundledLogo() {
+    final asset = findBundledStationLogo(station);
+    if (asset == null) return fallback;
+
+    if (asset.endsWith('.svg')) {
+      return SvgPicture.asset(
+        asset,
+        fit: BoxFit.contain,
+        excludeFromSemantics: true,
+        placeholderBuilder: (_) => fallback,
+        errorBuilder: (_, _, _) => fallback,
+      );
+    }
+    return Image.asset(
+      asset,
+      fit: BoxFit.contain,
+      excludeFromSemantics: true,
       frameBuilder: (_, child, frame, _) => frame == null ? fallback : child,
       errorBuilder: (_, _, _) => fallback,
     );

@@ -127,7 +127,7 @@ class StationArtwork extends StatelessWidget {
       borderRadius: BorderRadius.circular(12),
       child: SizedBox.square(
         dimension: size,
-        child: StationLogo(url: station.favicon, fallback: fallback),
+        child: StationLogo(station: station, fallback: fallback),
       ),
     );
   }

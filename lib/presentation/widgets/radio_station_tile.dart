@@ -89,6 +89,7 @@ class RadioStationTile extends StatelessWidget {
         Expanded(
           flex: 3,
           child: Stack(
+            fit: StackFit.expand,
             children: [
               Container(
                 width: double.infinity,
@@ -218,7 +219,7 @@ class RadioStationTile extends StatelessWidget {
   }
 
   Widget _buildStationImage() =>
-      StationLogo(url: station.favicon, fallback: _buildFallbackImage());
+      StationLogo(station: station, fallback: _buildFallbackImage());
 
   Widget _buildFallbackImage() {
     final colors = [
