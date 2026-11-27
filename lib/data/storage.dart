@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/radio_station.dart';
@@ -238,16 +239,28 @@ class StorageService {
   }
 
   Future<List<RadioStation>> resolveFavorites(
-    Iterable<RadioStation> candidates,
-  ) async {
+    Iterable<RadioStation> candidates, {
+    bool refreshExisting = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     final favorites = await _read(prefs);
     var changed = false;
     for (final station in candidates) {
       final id = station.stationuuid;
-      if (favorites.containsKey(id) && favorites[id] == null) {
+      if (!favorites.containsKey(id)) continue;
+      final saved = favorites[id];
+      if (saved == null) {
         favorites[id] = station;
         changed = true;
+      } else if (refreshExisting) {
+        final previous = saved.toJson();
+        final incoming = station.toJson();
+        incoming.removeWhere((key, value) => value == '' || value == 0);
+        final merged = {...previous, ...incoming};
+        if (!mapEquals(previous, merged)) {
+          favorites[id] = RadioStation.fromJson(merged);
+          changed = true;
+        }
       }
     }
     if (changed) await _write(prefs, favorites);

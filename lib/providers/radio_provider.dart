@@ -373,17 +373,30 @@ class RadioProvider extends ChangeNotifier {
 
   Future<void> _performSearch(String query, int request) async {
     try {
-      final results = await _repository.searchStations(query);
+      final repository = _repository;
+      final (:stations, :source) = repository is StationCatalogResults
+          ? await (repository as StationCatalogResults).searchStationsResult(
+              query,
+            )
+          : (
+              stations: await repository.searchStations(query),
+              source:
+                  repository is CacheStatus &&
+                      (repository as CacheStatus).searchFromCache
+                  ? StationSource.cache
+                  : StationSource.unknown,
+            );
       if (!_disposed && request == _searchRequest) {
-        _searchResults = results;
-        final source = _repository;
-        _searchFromCache =
-            source is CacheStatus && (source as CacheStatus).searchFromCache;
+        _searchResults = stations;
+        _searchFromCache = source == StationSource.cache;
         _searchError = null;
-        if (results.isNotEmpty) {
+        if (stations.isNotEmpty) {
           await _queueFavoriteChange(() async {
             if (_disposed || request != _searchRequest) return;
-            _favoriteStations = await _storage.resolveFavorites(results);
+            _favoriteStations = await _storage.resolveFavorites(
+              stations,
+              refreshExisting: source == StationSource.network,
+            );
           });
         }
       }
@@ -442,16 +455,27 @@ class RadioProvider extends ChangeNotifier {
     _catalogError = null;
     _setLoading(true);
     try {
-      final stations = await _repository.getRadioStations();
+      final repository = _repository;
+      final (:stations, :source) = repository is StationCatalogResults
+          ? await (repository as StationCatalogResults).getRadioStationsResult()
+          : (
+              stations: await repository.getRadioStations(),
+              source:
+                  repository is CacheStatus &&
+                      (repository as CacheStatus).catalogFromCache
+                  ? StationSource.cache
+                  : StationSource.unknown,
+            );
       if (_disposed || request != _catalogRequest) return;
       _stations = stations;
-      final source = _repository;
-      _catalogFromCache =
-          source is CacheStatus && (source as CacheStatus).catalogFromCache;
+      _catalogFromCache = source == StationSource.cache;
       if (stations.isNotEmpty) {
         await _queueFavoriteChange(() async {
           if (_disposed || request != _catalogRequest) return;
-          _favoriteStations = await _storage.resolveFavorites(stations);
+          _favoriteStations = await _storage.resolveFavorites(
+            stations,
+            refreshExisting: source == StationSource.network,
+          );
         });
       }
     } catch (error) {

@@ -48,4 +48,54 @@ void main() {
       'station-id',
     );
   });
+
+  test(
+    'fresh cards update favorites in place and skip identical writes',
+    () async {
+      final old = RadioStation(
+        stationuuid: station.stationuuid,
+        name: station.name,
+        url: station.url,
+        favicon: 'https://example.test/logo.png',
+        bitrate: 128,
+      );
+      final other = RadioStation(
+        stationuuid: 'other',
+        name: 'Other',
+        url: 'https://example.test/other',
+      );
+      const key = 'favorite_stations_v2';
+      SharedPreferences.setMockInitialValues({
+        key: [jsonEncode(other.toJson()), jsonEncode(old.toJson())],
+      });
+      final fresh = RadioStation(
+        stationuuid: station.stationuuid,
+        name: 'Updated radio',
+        url: 'https://example.test/new',
+      );
+      final storage = StorageService();
+      final updated = await storage.resolveFavorites([
+        fresh,
+      ], refreshExisting: true);
+      expect(updated.map((card) => card.stationuuid), [
+        'other',
+        station.stationuuid,
+      ]);
+      expect(updated.first.toJson(), other.toJson());
+      expect(updated.last.url, fresh.url);
+      expect(updated.last.name, fresh.name);
+      expect(updated.last.favicon, old.favicon);
+      expect(updated.last.bitrate, old.bitrate);
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final reloaded = await StorageService().loadFavoriteStations();
+      expect(reloaded.last.toJson(), updated.last.toJson());
+      final raw = prefs.getStringList(key)!.map((card) => ' $card ').toList();
+      await prefs.setStringList(key, raw);
+      await storage.resolveFavorites([fresh], refreshExisting: true);
+      await storage.resolveFavorites([old]);
+      expect(prefs.getStringList(key), raw);
+    },
+  );
 }

@@ -222,15 +222,17 @@ void main() {
         storage: storage,
       );
       repository.setCountryCode('DE');
-      expect((await repository.getRadioStations()).single.stationuuid, 'de');
+      final cached = await repository.getRadioStationsResult();
+      expect(cached.stations.single.stationuuid, 'de');
+      expect(cached.source, StationSource.cache);
       expect(repository.catalogFromCache, isTrue);
       repository.setCountryCode('RU');
+      final fallback = await repository.getRadioStationsResult();
       expect(
-        (await repository.getRadioStations()).every(
-          (station) => station.countrycode == 'RU',
-        ),
+        fallback.stations.every((station) => station.countrycode == 'RU'),
         isTrue,
       );
+      expect(fallback.source, StationSource.fallback);
       repository.setCountryCode('US');
       await expectLater(
         repository.getRadioStations(),

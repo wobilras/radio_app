@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:radio_app/data/models/radio_station.dart';
 import 'package:radio_app/data/radio_audio_handler.dart';
+import 'package:radio_app/data/radio_browser.dart';
 import 'package:radio_app/data/radio_player.dart';
 import 'package:radio_app/data/repositories/radio_repository.dart';
 import 'package:radio_app/data/storage.dart';
@@ -85,6 +88,45 @@ class FakeRadioRepository implements RadioRepository {
   void dispose() => unawaited(selected.close());
 }
 
+class FavoritesBrowser extends Fake implements RadioBrowserService {
+  Completer<List<RadioStation>>? catalog;
+  final search = Completer<List<RadioStation>>();
+
+  @override
+  Future<List<RadioStation>> getStationsByCountry(
+    String code, {
+    CancelToken? cancelToken,
+  }) async {
+    if (catalog case final request?) return request.future;
+    throw DioException(
+      requestOptions: RequestOptions(),
+      type: DioExceptionType.connectionError,
+    );
+  }
+
+  @override
+  Future<List<RadioStation>> searchStations({
+    String? name,
+    String? country,
+    String? countryCode,
+    String? tag,
+    int limit = 50,
+    CancelToken? cancelToken,
+  }) => search.future;
+
+  @override
+  Future<RadioStation?> getStationById(
+    String id, {
+    CancelToken? cancelToken,
+  }) async => null;
+
+  @override
+  Future<void> registerStationClick(String id) async {}
+
+  @override
+  void dispose() {}
+}
+
 class FirstReadFailsStorage extends StorageService {
   bool _fail = true;
 
@@ -150,6 +192,98 @@ class SharedPlaybackRepository extends FakeRadioRepository
 }
 
 void main() {
+  testWidgets('network updates favorites, offline cache and removal survive', (
+    tester,
+  ) async {
+    final old = RadioStation(
+      stationuuid: 'saved',
+      name: 'Saved station',
+      url: 'https://example.test/old',
+    );
+    final fresh = RadioStation(
+      stationuuid: old.stationuuid,
+      name: old.name,
+      url: 'https://example.test/new',
+    );
+    final legacy = RadioStation(
+      stationuuid: 'legacy',
+      name: 'Legacy station',
+      url: 'https://example.test/legacy',
+    );
+    SharedPreferences.setMockInitialValues({
+      'catalog_country_code': 'RU',
+      'favorite_stations': [
+        jsonEncode(old.toJson()),
+        jsonEncode(legacy.stationuuid),
+      ],
+    });
+    final storage = StorageService();
+    final online = FavoritesBrowser()
+      ..catalog = Completer<List<RadioStation>>();
+    final firstPlayer = FakeAudioPlayer();
+    final first = RadioProvider(
+      repository: RadioRepositoryImpl(
+        browserService: online,
+        audioService: AudioPlayerService(playerFactory: () => firstPlayer),
+        storage: storage,
+      ),
+      storage: storage,
+    );
+    await tester.pump();
+    final load = first.loadStations();
+    online.catalog!.complete([fresh, legacy]);
+    await load;
+    first.setCurrentTab(TabType.favorites);
+    expect(first.filteredStations.map((station) => station.url), [
+      fresh.url,
+      legacy.url,
+    ]);
+    await first.playStation(first.filteredStations.first);
+    expect(firstPlayer.loaded, [fresh.url]);
+    first.dispose();
+    await tester.pump();
+
+    await storage.saveStationCache('catalog', 'catalog_RU', [old]);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final offline = FavoritesBrowser();
+    final secondPlayer = FakeAudioPlayer();
+    final second = RadioProvider(
+      repository: RadioRepositoryImpl(
+        browserService: offline,
+        audioService: AudioPlayerService(playerFactory: () => secondPlayer),
+        storage: StorageService(),
+      ),
+      storage: StorageService(),
+    );
+    addTearDown(second.dispose);
+    await tester.pump();
+    await second.loadStations();
+    expect(second.stations.single.url, old.url);
+    second.setCurrentTab(TabType.favorites);
+    expect(second.filteredStations.first.url, fresh.url);
+    await second.playStation(second.filteredStations.first);
+    expect(secondPlayer.loaded, [fresh.url]);
+
+    second.setCurrentTab(TabType.stations);
+    second.searchController.text = 'saved';
+    final search = second.reloadActive();
+    final removing = second.toggleFavorite(fresh);
+    final freshLegacy = RadioStation(
+      stationuuid: legacy.stationuuid,
+      name: legacy.name,
+      url: 'https://example.test/new-legacy',
+    );
+    offline.search.complete([old, freshLegacy]);
+    await Future.wait([search, removing]);
+    second.setCurrentTab(TabType.favorites);
+    expect(second.filteredStations.map((station) => station.stationuuid), [
+      'legacy',
+    ]);
+    await prefs.reload();
+    expect((await storage.loadFavoriteStations()).single.url, freshLegacy.url);
+  });
+
   testWidgets('mini player retries a failed stop from the playback stream', (
     tester,
   ) async {

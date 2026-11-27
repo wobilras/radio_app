@@ -41,6 +41,15 @@ abstract class CacheStatus {
   bool get searchFromCache;
 }
 
+enum StationSource { network, cache, fallback, unknown }
+
+typedef StationResult = ({List<RadioStation> stations, StationSource source});
+
+abstract class StationCatalogResults {
+  Future<StationResult> getRadioStationsResult();
+  Future<StationResult> searchStationsResult(String query);
+}
+
 abstract class PlaybackUpdates {
   RadioPlayback get playback;
   Stream<RadioPlayback> get playbackStream;
@@ -56,6 +65,7 @@ class RadioRepositoryImpl
         CancelableSearch,
         CountryCatalog,
         CacheStatus,
+        StationCatalogResults,
         PlaybackUpdates,
         PlaybackErrors {
   RadioRepositoryImpl({
@@ -265,7 +275,11 @@ class RadioRepositoryImpl
   }
 
   @override
-  Future<List<RadioStation>> getRadioStations() async {
+  Future<List<RadioStation>> getRadioStations() async =>
+      (await getRadioStationsResult()).stations;
+
+  @override
+  Future<StationResult> getRadioStationsResult() async {
     final code = _countryCode;
     final token = CancelToken();
     _catalogToken = token;
@@ -288,7 +302,7 @@ class RadioRepositoryImpl
       }
       if (!token.isCancelled) catalogFromCache = false;
       _saveCache('catalog', 'catalog_$code', result, token);
-      return result;
+      return (stations: result, source: StationSource.network);
     } on DioException catch (error) {
       if (error.type == DioExceptionType.cancel) rethrow;
       final status = error.response?.statusCode;
@@ -312,19 +326,23 @@ class RadioRepositoryImpl
       }
       if (cached != null) {
         catalogFromCache = true;
-        return cached;
+        return (stations: cached, source: StationSource.cache);
       }
       catalogFromCache = false;
       final fallback = _getFallbackStations()
           .where((station) => station.countrycode == code)
           .toList();
       if (fallback.isEmpty) rethrow;
-      return fallback;
+      return (stations: fallback, source: StationSource.fallback);
     }
   }
 
   @override
-  Future<List<RadioStation>> searchStations(String query) async {
+  Future<List<RadioStation>> searchStations(String query) async =>
+      (await searchStationsResult(query)).stations;
+
+  @override
+  Future<StationResult> searchStationsResult(String query) async {
     cancelSearch();
     final token = CancelToken();
     _searchToken = token;
@@ -344,7 +362,7 @@ class RadioRepositoryImpl
       }
       if (!token.isCancelled) searchFromCache = false;
       _saveCache('search', key, stations, token);
-      return stations;
+      return (stations: stations, source: StationSource.network);
     } on DioException catch (error) {
       if (error.type == DioExceptionType.cancel) rethrow;
       final status = error.response?.statusCode;
@@ -363,7 +381,7 @@ class RadioRepositoryImpl
       }
       if (cached != null) {
         searchFromCache = true;
-        return cached;
+        return (stations: cached, source: StationSource.cache);
       }
       rethrow;
     }
