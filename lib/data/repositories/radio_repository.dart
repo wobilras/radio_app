@@ -68,6 +68,7 @@ class RadioRepositoryImpl
            audioService ??
            AudioPlayerService(
              configurePlatform: RadioAudioHandler.configurePlatform,
+             requestAudioFocus: RadioAudioHandler.requestAudioFocus,
            ),
        _storage = storage ?? StorageService(),
        _playlists = playlistService;

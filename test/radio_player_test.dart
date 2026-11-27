@@ -106,6 +106,133 @@ class FakeAudioPlayer extends Fake implements AudioPlayer {
 
 void main() {
   test(
+    'a station selected during a temporary interruption waits for focus',
+    () async {
+      final player = FakeAudioPlayer();
+      final service = AudioPlayerService(playerFactory: () => player);
+      addTearDown(service.dispose);
+      await service.playStation('a', 'https://example.test/a');
+      await service.interrupt(canResume: true);
+
+      await service.playStation('b', 'https://example.test/b');
+      expect(service.playback.station?.stationuuid, 'b');
+      expect(service.playback.phase, RadioPlaybackPhase.paused);
+      expect(player.loaded, ['https://example.test/a']);
+
+      await service.endInterruption(canResume: true);
+      expect(service.playback.phase, RadioPlaybackPhase.playing);
+      expect(player.loaded, [
+        'https://example.test/a',
+        'https://example.test/b',
+      ]);
+    },
+  );
+
+  test(
+    'returning from interrupted playback opens the live stream again',
+    () async {
+      final player = FakeAudioPlayer();
+      final service = AudioPlayerService(playerFactory: () => player);
+      addTearDown(service.dispose);
+      const url = 'https://example.test/a';
+      await service.playStation('a', url);
+      await service.interrupt(canResume: true);
+      await service.endInterruption(canResume: true);
+      expect(player.loaded, [url, url]);
+      expect(service.playback.phase, RadioPlaybackPhase.playing);
+    },
+  );
+
+  test(
+    'manual Play after a missing focus event requires granted focus',
+    () async {
+      final player = FakeAudioPlayer();
+      var granted = false;
+      final service = AudioPlayerService(
+        playerFactory: () => player,
+        requestAudioFocus: () async => granted,
+      );
+      addTearDown(service.dispose);
+      const url = 'https://example.test/a';
+      await service.playStation('a', url);
+      await service.interrupt(canResume: true);
+      await service.resumeStation('a');
+      expect(service.playback.phase, RadioPlaybackPhase.paused);
+      expect(player.loaded, [url]);
+      granted = true;
+      await service.resumeStation('a');
+      expect(service.playback.phase, RadioPlaybackPhase.playing);
+      expect(player.loaded, [url, url]);
+    },
+  );
+
+  test('system interruption cancels retries until focus returns', () async {
+    final player = FakeAudioPlayer();
+    final service = AudioPlayerService(
+      playerFactory: () => player,
+      retryDelays: const [Duration(milliseconds: 50)],
+    );
+    addTearDown(service.dispose);
+    const url = 'https://example.test/a';
+    await service.playStation('a', url);
+    player.errors.add(PlayerException(2001, 'connection lost', null));
+    await service.interrupt(canResume: true);
+    await Future<void>.delayed(const Duration(milliseconds: 75));
+    expect(player.loaded, [url]);
+    expect(service.playback.phase, RadioPlaybackPhase.paused);
+    await service.endInterruption(canResume: true);
+    expect(player.loaded, [url, url]);
+    expect(service.playback.phase, RadioPlaybackPhase.playing);
+
+    player.errors.add(PlayerException(2001, 'connection lost', null));
+    await service.stop();
+    await Future<void>.delayed(const Duration(milliseconds: 75));
+    expect(player.loaded, [url, url]);
+    expect(service.playback.phase, RadioPlaybackPhase.idle);
+  });
+
+  test('reconnection ends after the configured attempts', () async {
+    final player = FakeAudioPlayer();
+    final service = AudioPlayerService(
+      playerFactory: () => player,
+      retryDelays: const [
+        Duration(milliseconds: 5),
+        Duration(milliseconds: 10),
+      ],
+    );
+    addTearDown(service.dispose);
+    const url = 'https://example.test/a';
+    await service.playStation('a', url);
+    player.failing.add(url);
+    final failed = service.playbackStream.firstWhere(
+      (state) => state.phase == RadioPlaybackPhase.failed,
+    );
+    player.errors.add(PlayerException(2001, 'connection lost', null));
+    await failed;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(player.loaded, [url, url, url]);
+  });
+
+  test('an established stream recovers after its last source drops', () async {
+    final player = FakeAudioPlayer();
+    final service = AudioPlayerService(
+      playerFactory: () => player,
+      retryDelays: const [Duration(milliseconds: 10)],
+    );
+    addTearDown(service.dispose);
+    const url = 'https://example.test/a';
+    await service.playStation('a', url);
+    final recovered = service.playbackStream.firstWhere(
+      (state) => state.phase == RadioPlaybackPhase.playing,
+    );
+    player.errors.add(PlayerException(2001, 'connection lost', null));
+    expect(service.playback.phase, RadioPlaybackPhase.buffering);
+    expect(player.loaded, [url]);
+    await recovered;
+    expect(player.loaded, [url, url]);
+  });
+
+  test(
     'ICY is retained on pause and cleared for a replacement source',
     () async {
       final player = FakeAudioPlayer();
@@ -391,7 +518,10 @@ void main() {
     () async {
       final player = FakeAudioPlayer()
         ..failing.add('https://example.test/second');
-      final service = AudioPlayerService(playerFactory: () => player);
+      final service = AudioPlayerService(
+        playerFactory: () => player,
+        retryDelays: const [],
+      );
       final failed = service.playbackStream.firstWhere(
         (state) => state.phase == RadioPlaybackPhase.failed,
       );

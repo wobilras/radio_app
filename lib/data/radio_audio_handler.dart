@@ -38,6 +38,7 @@ class RadioAudioHandler extends BaseAudioHandler {
           androidNotificationChannelId: 'com.example.radio_app.playback',
           androidNotificationChannelName: 'Радио',
           androidResumeOnClick: false,
+          androidStopForegroundOnPause: false,
         ),
       );
     } catch (error) {
@@ -52,17 +53,22 @@ class RadioAudioHandler extends BaseAudioHandler {
     if (session != null) handler._attachSession(session);
   }
 
+  static Future<bool> requestAudioFocus() async =>
+      (await AudioSession.instance).setActive(true);
+
   void _attachSession(AudioSession session) {
     _interruptions = session.interruptionEventStream.listen((event) {
-      final resumable = event.type != AudioInterruptionType.unknown;
+      if (event.type == AudioInterruptionType.duck) return;
       _handleSessionCommand(
         event.begin
-            ? _player.interrupt(canResume: resumable)
-            : _player.endInterruption(canResume: resumable),
+            ? _player.interrupt(canResume: true)
+            : _player.endInterruption(
+                canResume: event.type == AudioInterruptionType.pause,
+              ),
       );
     });
     _unplugged = session.becomingNoisyEventStream.listen(
-      (_) => _handleSessionCommand(_player.interrupt(canResume: false)),
+      (_) => _handleSessionCommand(_player.disconnectOutput()),
     );
   }
 
@@ -84,9 +90,7 @@ class RadioAudioHandler extends BaseAudioHandler {
   }
 
   void _update(RadioPlayback state) {
-    final inactive =
-        state.phase == RadioPlaybackPhase.idle ||
-        state.phase == RadioPlaybackPhase.failed;
+    final inactive = state.phase == RadioPlaybackPhase.idle;
     final station = inactive ? null : state.station;
     if (_station != station) {
       _station = station;
@@ -99,8 +103,8 @@ class RadioAudioHandler extends BaseAudioHandler {
         state.phase == RadioPlaybackPhase.playing ||
         state.phase == RadioPlaybackPhase.buffering;
     final processingState = switch (state.phase) {
-      RadioPlaybackPhase.idle ||
-      RadioPlaybackPhase.failed => AudioProcessingState.idle,
+      RadioPlaybackPhase.idle => AudioProcessingState.idle,
+      RadioPlaybackPhase.failed => AudioProcessingState.error,
       RadioPlaybackPhase.loading => AudioProcessingState.loading,
       RadioPlaybackPhase.buffering => AudioProcessingState.buffering,
       RadioPlaybackPhase.playing ||
@@ -142,7 +146,9 @@ class RadioAudioHandler extends BaseAudioHandler {
   Future<void> play() async {
     final state = _player.playback;
     final station = state.station;
-    if (station != null && state.phase == RadioPlaybackPhase.paused) {
+    if (station != null &&
+        (state.phase == RadioPlaybackPhase.paused ||
+            state.phase == RadioPlaybackPhase.failed)) {
       await _player.resumeStation(station.stationuuid);
     }
   }

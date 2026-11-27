@@ -8,6 +8,26 @@ import 'radio_player_test.dart' show FakeAudioPlayer;
 
 void main() {
   test(
+    'system Play can retry a failed station and retains its media item',
+    () async {
+      const url = 'https://example.test/live';
+      final native = FakeAudioPlayer()..failing.add(url);
+      final service = AudioPlayerService(playerFactory: () => native);
+      final handler = RadioAudioHandler(service);
+      addTearDown(service.dispose);
+      await expectLater(service.playStation('radio', url), throwsStateError);
+      await Future<void>.delayed(Duration.zero);
+      expect(handler.mediaItem.value?.id, 'radio');
+      expect(handler.playbackState.value.controls, contains(MediaControl.play));
+
+      native.failing.clear();
+      await handler.play();
+      expect(service.playback.phase, RadioPlaybackPhase.playing);
+      expect(native.loaded, [url, url]);
+    },
+  );
+
+  test(
     'system commands control the same live player and publish its state',
     () async {
       final native = FakeAudioPlayer();

@@ -17,6 +17,17 @@ class AudioPlayerService {
   AudioPlayerService({
     AudioPlayer Function()? playerFactory,
     this.configurePlatform,
+    this.requestAudioFocus,
+    this.retryDelays = const [
+      Duration(seconds: 2),
+      Duration(seconds: 5),
+      Duration(seconds: 10),
+      Duration(seconds: 20),
+      Duration(seconds: 30),
+      Duration(seconds: 30),
+      Duration(seconds: 30),
+      Duration(seconds: 30),
+    ],
     this.startTimeout = const Duration(seconds: 12),
     this.bufferTimeout = const Duration(seconds: 20),
   }) : _createPlayer =
@@ -24,6 +35,8 @@ class AudioPlayerService {
 
   final AudioPlayer Function() _createPlayer;
   final Future<void> Function(AudioPlayerService)? configurePlatform;
+  final Future<bool> Function()? requestAudioFocus;
+  final List<Duration> retryDelays;
   Future<void>? _platformSetup;
   final Duration startTimeout;
   final Duration bufferTimeout;
@@ -33,6 +46,11 @@ class AudioPlayerService {
   StreamSubscription<IcyMetadata?>? _icySubscription;
   int _transportCommand = 0;
   String? _interruptedStationId;
+  bool _focusInterrupted = false;
+  Future<void>? _focusPause;
+  Timer? _retryTimer;
+  int _retryIndex = 0;
+  Stopwatch? _playingFor;
   Timer? _bufferTimer;
   int _intent = 0;
   Completer<void> _intentCancelled = Completer<void>();
@@ -87,15 +105,18 @@ class AudioPlayerService {
     _bufferTimer?.cancel();
     _bufferTimer = null;
     _selectedStationId = stationId;
-    _interruptedStationId = null;
+    _retryIndex = 0;
+    _interruptedStationId = _focusInterrupted ? stationId : null;
     _publish(
-      RadioPlaybackPhase.loading,
+      _focusInterrupted
+          ? RadioPlaybackPhase.paused
+          : RadioPlaybackPhase.loading,
       station:
           station ??
           RadioStation(stationuuid: stationId, name: stationId, url: streamUrl),
       clearIcy: true,
     );
-    _paused = false;
+    _paused = _focusInterrupted;
     _started = false;
     _candidateIndex = 0;
     _candidates = (candidates ?? [streamUrl]).toSet().toList();
@@ -109,6 +130,7 @@ class AudioPlayerService {
     );
     final recentlyFailed = _candidates.where(_recentFailures.containsKey);
     _candidates = [...healthy, ...recentlyFailed];
+    if (_paused) return false;
     try {
       await _preparePlayer();
       if (!_isCurrent(intent) || _paused) return false;
@@ -122,7 +144,7 @@ class AudioPlayerService {
 
   Future<void> _preparePlayer() async {
     await initialize();
-    final stopping = _stopping;
+    final stopping = _focusPause ?? _stopping;
     if (stopping != null) {
       await _untilCancelled(
         stopping,
@@ -131,7 +153,11 @@ class AudioPlayerService {
     }
   }
 
-  Future<bool> _tryCandidates(int intent, {required bool reportFailure}) async {
+  Future<bool> _tryCandidates(
+    int intent, {
+    required bool reportFailure,
+    bool reconnect = false,
+  }) async {
     if (_switchingIntent == intent || !_isCurrent(intent)) return false;
     _switchingIntent = intent;
     final cancelled = _intentCancelled.future;
@@ -176,6 +202,7 @@ class AudioPlayerService {
             return false;
           }
           _started = true;
+          _playingFor = Stopwatch()..start();
           _publish(RadioPlaybackPhase.playing);
           return true;
         } catch (error) {
@@ -203,6 +230,7 @@ class AudioPlayerService {
         }
       }
       if (_isCurrent(intent)) {
+        if (reconnect && _scheduleRetry(intent)) return false;
         _publish(RadioPlaybackPhase.failed, clearIcy: true);
         if (!reportFailure) throw StateError('All stream candidates failed');
       }
@@ -224,6 +252,8 @@ class AudioPlayerService {
   }
 
   int _newIntent() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
     if (!_intentCancelled.isCompleted) _intentCancelled.complete();
     _intentCancelled = Completer<void>();
     return ++_intent;
@@ -335,7 +365,7 @@ class AudioPlayerService {
   }
 
   void _onError() {
-    if (_disposed || _paused) return;
+    if (_disposed || _paused || _focusInterrupted) return;
     if (_switchingIntent == _intent) {
       final error = _startupError;
       if (error != null && !error.isCompleted) error.complete();
@@ -353,7 +383,42 @@ class AudioPlayerService {
     if (_candidateIndex >= _candidates.length) {
       unawaited(_stopPlayer().catchError((Object _) {}));
     }
-    unawaited(_tryCandidates(intent, reportFailure: true));
+    if ((_playingFor?.elapsed ?? Duration.zero) >=
+        const Duration(seconds: 30)) {
+      _retryIndex = 0;
+    }
+    unawaited(_tryCandidates(intent, reportFailure: true, reconnect: true));
+  }
+
+  bool _scheduleRetry(int intent) {
+    if (_paused || _focusInterrupted || _retryIndex >= retryDelays.length) {
+      return false;
+    }
+    _publish(RadioPlaybackPhase.buffering, clearIcy: true);
+    _retryTimer = Timer(retryDelays[_retryIndex++], () {
+      _retryTimer = null;
+      _candidateIndex = 0;
+      unawaited(_reloadSelected(intent, reconnect: true));
+    });
+    return true;
+  }
+
+  Future<void> _reloadSelected(int intent, {required bool reconnect}) async {
+    try {
+      await _preparePlayer();
+      if (_isCurrent(intent) && !_paused) {
+        await _tryCandidates(intent, reportFailure: true, reconnect: reconnect);
+      }
+    } catch (error) {
+      if (!_isCurrent(intent) || _paused) return;
+      _publish(RadioPlaybackPhase.failed, clearIcy: true);
+      if (!reconnect) rethrow;
+      developer.log(
+        'Radio reconnect failed',
+        name: 'radio.playback',
+        error: error.runtimeType,
+      );
+    }
   }
 
   Future<void> stop() async {
@@ -378,10 +443,13 @@ class AudioPlayerService {
   Future<void> _pause() async {
     final command = ++_transportCommand;
     _paused = true;
+    final waitingToRetry = _retryTimer != null;
+    if (waitingToRetry) _newIntent();
     _bufferTimer?.cancel();
     _bufferTimer = null;
 
     var intent = _intent;
+    if (waitingToRetry) _candidateIndex = 0;
     if (!_started && _switchingIntent == intent) {
       intent = _newIntent();
       if (_candidateIndex > 0) _candidateIndex--;
@@ -401,22 +469,21 @@ class AudioPlayerService {
 
   Future<void> resumeStation(String stationId) async {
     if (_selectedStationId != stationId || _disposed) return;
-    _interruptedStationId = null;
-    ++_transportCommand;
-    _paused = false;
+    final command = ++_transportCommand;
     final intent = _intent;
+    if (_focusInterrupted) {
+      final request = requestAudioFocus;
+      if (request == null || !await request()) return;
+      if (!_isCurrent(intent) || command != _transportCommand) return;
+      _focusInterrupted = false;
+    }
+    _interruptedStationId = null;
+    _paused = false;
+    _retryIndex = 0;
     if (!_started) {
+      if (_candidateIndex >= _candidates.length) _candidateIndex = 0;
       _publish(RadioPlaybackPhase.loading);
-      try {
-        await _preparePlayer();
-        if (_isCurrent(intent) && !_paused) {
-          await _tryCandidates(intent, reportFailure: true);
-        }
-      } catch (_) {
-        if (!_isCurrent(intent) || _paused) return;
-        _publish(RadioPlaybackPhase.failed, clearIcy: true);
-        rethrow;
-      }
+      await _reloadSelected(intent, reconnect: false);
       return;
     }
     final attempt = _attempt;
@@ -428,20 +495,62 @@ class AudioPlayerService {
   }
 
   Future<void> interrupt({required bool canResume}) async {
-    final stationId = _selectedStationId;
-    if (stationId == null || _playback.phase == RadioPlaybackPhase.failed) {
+    if (_disposed) return;
+    if (_focusInterrupted) {
+      if (!canResume) _interruptedStationId = null;
       return;
     }
-    if (!canResume) _interruptedStationId = null;
-    if (_paused) return;
+    _focusInterrupted = true;
+    final stationId = _selectedStationId;
+    if (stationId == null ||
+        _paused ||
+        _playback.phase == RadioPlaybackPhase.failed) {
+      return;
+    }
     _interruptedStationId = canResume ? stationId : null;
-    await _pause();
+    final pause = _pause();
+    _started = false;
+    _candidateIndex = 0;
+    _focusPause = pause;
+    try {
+      await pause;
+    } finally {
+      if (identical(_focusPause, pause)) _focusPause = null;
+    }
   }
 
   Future<void> endInterruption({required bool canResume}) async {
+    if (!_focusInterrupted || _disposed) return;
+    final pendingPause = _focusPause;
+    if (pendingPause != null) {
+      try {
+        await pendingPause;
+      } catch (_) {
+        // A fresh load can recover a source whose native pause failed.
+      }
+    }
+    if (!_focusInterrupted || _disposed) return;
+    _focusInterrupted = false;
     final stationId = _interruptedStationId;
     _interruptedStationId = null;
-    if (canResume && stationId != null) await resumeStation(stationId);
+    if (!canResume || stationId == null || stationId != _selectedStationId) {
+      return;
+    }
+    ++_transportCommand;
+    _paused = false;
+    _candidateIndex = 0;
+    _publish(RadioPlaybackPhase.loading, clearIcy: true);
+    await _reloadSelected(_intent, reconnect: true);
+  }
+
+  Future<void> disconnectOutput() async {
+    _interruptedStationId = null;
+    final stationId = _selectedStationId;
+    if (stationId != null &&
+        !_paused &&
+        _playback.phase != RadioPlaybackPhase.failed) {
+      await _pause();
+    }
   }
 
   bool _isCurrent(int intent) => !_disposed && _intent == intent;

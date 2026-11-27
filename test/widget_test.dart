@@ -471,7 +471,10 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       final native = FakeAudioPlayer();
-      final service = AudioPlayerService(playerFactory: () => native);
+      final service = AudioPlayerService(
+        playerFactory: () => native,
+        retryDelays: const [],
+      );
       final repository = SharedPlaybackRepository(service);
       final provider = RadioProvider(
         repository: repository,
