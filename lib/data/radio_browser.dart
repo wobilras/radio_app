@@ -5,6 +5,7 @@ import 'dart:developer' as developer;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import 'retry_after.dart';
 import 'models/radio_station.dart';
 import 'models/radio_country.dart';
 import 'storage.dart';
@@ -171,9 +172,14 @@ class RadioBrowserService {
           rethrow;
         }
         if (status == 429) {
-          final retryAt = _retryAfter(
+          final now = DateTime.now();
+          final (:seconds, :date) = parseRetryAfter(
             error.response?.headers.value('retry-after'),
+            now: now,
           );
+          final retryAt = seconds == null
+              ? date
+              : now.add(Duration(seconds: seconds.clamp(0, 86400)));
           if (retryAt != null) {
             _rateLimits[mirror.host] = retryAt;
           }
@@ -200,43 +206,6 @@ class RadioBrowserService {
       type: DioExceptionType.connectionError,
       error: failure,
     );
-  }
-
-  DateTime? _retryAfter(String? value) {
-    if (value == null) return null;
-    final seconds = int.tryParse(value.trim());
-    if (seconds != null) {
-      return DateTime.now().add(Duration(seconds: seconds.clamp(0, 86400)));
-    }
-    final match = RegExp(
-      r'^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$',
-    ).firstMatch(value);
-    if (match == null) return null;
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    final month = months.indexOf(match[2]!);
-    if (month < 0) return null;
-    final date = DateTime.utc(
-      int.parse(match[3]!),
-      month + 1,
-      int.parse(match[1]!),
-      int.parse(match[4]!),
-      int.parse(match[5]!),
-      int.parse(match[6]!),
-    );
-    return date.isAfter(DateTime.now().toUtc()) ? date : null;
   }
 
   Future<void> _saveLast(Uri mirror) async {

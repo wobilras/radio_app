@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 
+import 'retry_after.dart';
 import 'storage.dart';
 
 class PlaylistEntry {
@@ -138,15 +139,15 @@ class GithubPlaylist {
         if (status == 429) {
           final header =
               error.response?.headers.value('retry-after')?.trim() ?? '';
-          final seconds = int.tryParse(header);
+          final now = DateTime.now();
+          final (:seconds, :date) = parseRetryAfter(header, now: now);
           if (seconds != null && seconds > 0) {
-            _retryAfter[code] = DateTime.now().add(
+            _retryAfter[code] = now.add(
               Duration(seconds: seconds.clamp(1, 86400)),
             );
             return cached;
           }
-          final date = _retryAfterDate(header);
-          if (date != null && date.isAfter(DateTime.now())) {
+          if (date != null) {
             _retryAfter[code] = date;
             return cached;
           }
@@ -163,37 +164,6 @@ class GithubPlaylist {
       }
     }
     return cached;
-  }
-
-  DateTime? _retryAfterDate(String value) {
-    final match = RegExp(
-      r'^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$',
-    ).firstMatch(value);
-    if (match == null) return null;
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    final month = months.indexOf(match[2]!);
-    if (month < 0) return null;
-    return DateTime.utc(
-      int.parse(match[3]!),
-      month + 1,
-      int.parse(match[1]!),
-      int.parse(match[4]!),
-      int.parse(match[5]!),
-      int.parse(match[6]!),
-    );
   }
 
   Future<({List<PlaylistEntry> entries, DateTime updated})?> readCache(
