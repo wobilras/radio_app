@@ -73,7 +73,15 @@ class AudioPlayerService {
   Future<void> initialize() async {
     if (_disposed || _player != null) return;
     final configure = configurePlatform;
-    if (configure != null) await (_platformSetup ??= configure(this));
+    if (configure != null) {
+      final setup = _platformSetup ??= Future<void>.sync(() => configure(this));
+      try {
+        await setup;
+      } catch (_) {
+        if (identical(_platformSetup, setup)) _platformSetup = null;
+        rethrow;
+      }
+    }
     if (_disposed || _player != null) return;
     final player = _createPlayer();
     _player = player;
@@ -372,16 +380,17 @@ class AudioPlayerService {
   }
 
   Future<void> stop() async {
-    _newIntent();
+    final intent = _newIntent();
     ++_attempt;
     _bufferTimer?.cancel();
     _bufferTimer = null;
     _started = false;
     _selectedStationId = null;
     _interruptedStationId = null;
+    await _stopPlayer();
+    if (!_isCurrent(intent)) return;
     _publish(RadioPlaybackPhase.idle, clearIcy: true);
     _setCurrentStation(null);
-    await _stopPlayer();
   }
 
   Future<void> pauseStation(String stationId) {

@@ -40,7 +40,8 @@ class RadioProvider extends ChangeNotifier {
   String? _catalogError;
   String? _searchError;
   String? _favoritesError;
-  ({String message, Future<void> Function() retry})? _playbackFailure;
+  ({String message, Future<void> Function() retry, String retryTooltip})?
+  _playbackFailure;
   TabType _currentTab = TabType.stations;
   String _searchQuery = '';
   int _searchRequest = 0;
@@ -72,8 +73,8 @@ class RadioProvider extends ChangeNotifier {
       ? null
       : (_searchQuery.isEmpty ? _catalogError : _searchError);
   String? get favoritesError => _favoritesError;
-  ({String message, Future<void> Function() retry})? get playbackFailure =>
-      _playbackFailure;
+  ({String message, Future<void> Function() retry, String retryTooltip})?
+  get playbackFailure => _playbackFailure;
   bool get hasFallbackStations =>
       _currentTab == TabType.stations &&
       _searchQuery.isEmpty &&
@@ -143,6 +144,7 @@ class RadioProvider extends ChangeNotifier {
               _playbackFailure = (
                 message: 'Не удалось воспроизвести станцию.',
                 retry: () => _startPlayback(station),
+                retryTooltip: 'Повторить воспроизведение',
               );
               _publish();
             }
@@ -168,6 +170,7 @@ class RadioProvider extends ChangeNotifier {
         ? (
             message: 'Не удалось воспроизвести станцию.',
             retry: () => _startPlayback(station),
+            retryTooltip: 'Повторить воспроизведение',
           )
         : null;
     _publish();
@@ -523,6 +526,7 @@ class RadioProvider extends ChangeNotifier {
         _playbackFailure = (
           message: 'Не удалось изменить воспроизведение.',
           retry: togglePlayback,
+          retryTooltip: 'Повторить воспроизведение',
         );
       }
     } finally {
@@ -537,6 +541,7 @@ class RadioProvider extends ChangeNotifier {
       _repository.stopStation,
       'Не удалось остановить воспроизведение.',
       stopCurrentStation,
+      retryTooltip: 'Повторить остановку',
     );
   }
 
@@ -544,8 +549,9 @@ class RadioProvider extends ChangeNotifier {
     String? pendingId,
     Future<void> Function() action,
     String message,
-    Future<void> Function() retry,
-  ) async {
+    Future<void> Function() retry, {
+    String retryTooltip = 'Повторить воспроизведение',
+  }) async {
     final request = ++_playbackRequest;
     _playbackBusy = false;
     _pendingPlaybackId = pendingId;
@@ -565,7 +571,11 @@ class RadioProvider extends ChangeNotifier {
           name: 'radio.playback',
           error: error.runtimeType,
         );
-        _playbackFailure = (message: message, retry: retry);
+        _playbackFailure = (
+          message: message,
+          retry: retry,
+          retryTooltip: retryTooltip,
+        );
       }
     } finally {
       if (request == _playbackRequest) {

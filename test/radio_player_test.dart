@@ -199,9 +199,20 @@ void main() {
     },
   );
 
-  test('platform setup failure is observable as a playback failure', () async {
+  test('concurrent playback and initialization share a setup retry', () async {
+    final player = FakeAudioPlayer();
+    final retryGate = Completer<void>();
+    var setupAttempts = 0;
+    var playersCreated = 0;
     final service = AudioPlayerService(
-      configurePlatform: (_) async => throw StateError('setup failed'),
+      playerFactory: () {
+        playersCreated++;
+        return player;
+      },
+      configurePlatform: (_) async {
+        if (++setupAttempts == 1) throw StateError('setup failed');
+        await retryGate.future;
+      },
     );
     addTearDown(service.dispose);
 
@@ -211,6 +222,17 @@ void main() {
     );
     expect(service.playback.phase, RadioPlaybackPhase.failed);
     expect(service.playback.station?.stationuuid, 'a');
+    expect(playersCreated, 0);
+
+    final initialization = service.initialize();
+    final retry = service.playStation('a', 'https://example.test/live');
+    retryGate.complete();
+
+    await Future.wait([initialization, retry]);
+    expect(await retry, isTrue);
+    expect(setupAttempts, 2);
+    expect(playersCreated, 1);
+    expect(service.playback.phase, RadioPlaybackPhase.playing);
   });
 
   test('falls back to the next source and retains a single player', () async {
@@ -278,6 +300,57 @@ void main() {
       await service.dispose();
     },
   );
+
+  test('failed stop keeps playback visible until a successful retry', () async {
+    final player = FakeAudioPlayer();
+    final service = AudioPlayerService(playerFactory: () => player);
+    addTearDown(service.dispose);
+    await service.playStation('a', 'https://example.test/a');
+    player.emitIcy('Artist - Track');
+    final before = service.playback;
+
+    final gate = Completer<void>();
+    player.stopGate = gate;
+    final stopping = service.stop();
+    final failure = expectLater(stopping, throwsStateError);
+    gate.completeError(StateError('stop failed'));
+    await failure;
+
+    expect(service.playback, before);
+    expect(service.currentStationId, 'a');
+    expect(player.state.playing, isTrue);
+
+    await service.stop();
+
+    expect(player.state.playing, isFalse);
+    expect(service.currentStationId, isNull);
+    expect(service.playback, (
+      station: null,
+      phase: RadioPlaybackPhase.idle,
+      icyTitle: null,
+    ));
+  });
+
+  test('an earlier stop does not clear a newly selected station', () async {
+    final player = FakeAudioPlayer();
+    final service = AudioPlayerService(playerFactory: () => player);
+    addTearDown(service.dispose);
+    await service.playStation('a', 'https://example.test/a');
+
+    final gate = Completer<void>();
+    player.stopGate = gate;
+    final stopping = service.stop();
+    final whileStopping = service.playback;
+    final next = service.playStation('b', 'https://example.test/b');
+    expect(service.playback.station?.stationuuid, 'b');
+    gate.complete();
+
+    await stopping;
+    expect(service.playback.station?.stationuuid, 'b');
+    expect(await next, isTrue);
+    expect(whileStopping.station?.stationuuid, 'a');
+    expect(service.currentStationId, 'b');
+  });
 
   test(
     'new station starts while the previous source is still loading',

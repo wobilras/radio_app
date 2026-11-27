@@ -145,9 +145,8 @@ class _PlaybackButton extends StatelessWidget {
       onPressed: radio.playbackBusy
           ? null
           : (failure?.retry ?? radio.togglePlayback),
-      tooltip: failure != null
-          ? 'Повторить воспроизведение'
-          : (radio.isPaused ? 'Продолжить' : 'Пауза'),
+      tooltip:
+          failure?.retryTooltip ?? (radio.isPaused ? 'Продолжить' : 'Пауза'),
       icon: radio.isBuffering && failure == null
           ? const SizedBox.square(
               dimension: 22,

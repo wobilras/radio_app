@@ -150,6 +150,56 @@ class SharedPlaybackRepository extends FakeRadioRepository
 }
 
 void main() {
+  testWidgets('mini player retries a failed stop from the playback stream', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final native = FakeAudioPlayer();
+    final service = AudioPlayerService(playerFactory: () => native);
+    await tester.pumpWidget(
+      ChangeNotifierProvider(
+        create: (_) => RadioProvider(
+          repository: SharedPlaybackRepository(service),
+          storage: StorageService(),
+        ),
+        child: const MaterialApp(home: MainScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final tile = find.descendant(
+      of: find.byType(RadioStationTile),
+      matching: find.text('Station One'),
+    );
+    final miniStation = find.descendant(
+      of: find.byType(MiniPlayer),
+      matching: find.text('Station One'),
+    );
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(miniStation, findsOneWidget);
+
+    final gate = Completer<void>();
+    native.stopGate = gate;
+    await tester.tap(tile);
+    await tester.pump();
+    gate.completeError(StateError('stop failed'));
+    await tester.pumpAndSettle();
+
+    expect(miniStation, findsOneWidget);
+    expect(find.text('Не удалось остановить воспроизведение.'), findsOneWidget);
+    final retry = find.byTooltip('Повторить остановку');
+    expect(retry, findsOneWidget);
+    expect(native.state.playing, isTrue);
+
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(native.state.playing, isFalse);
+    expect(service.playback.phase, RadioPlaybackPhase.idle);
+    expect(miniStation, findsNothing);
+    expect(retry, findsNothing);
+  });
+
   testWidgets('wide player grows when long ICY metadata arrives', (
     tester,
   ) async {
