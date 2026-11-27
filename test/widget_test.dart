@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart';
 import 'package:provider/provider.dart';
 import 'package:radio_app/data/models/radio_station.dart';
 import 'package:radio_app/data/radio_audio_handler.dart';
@@ -21,11 +22,13 @@ import 'radio_player_test.dart' show FakeAudioPlayer;
 
 class FakeRadioRepository implements RadioRepository {
   @override
-  Future<void> pauseStation(String stationId) async {}
+  Future<void> pauseStation(String stationId) async =>
+      _emit(playback.station, RadioPlaybackPhase.paused);
 
   @override
-  Future<void> resumeStation(String stationId) async {}
-  final selected = StreamController<String?>.broadcast();
+  Future<void> resumeStation(String stationId) async =>
+      _emit(playback.station, RadioPlaybackPhase.playing);
+  final _states = StreamController<RadioPlayback>.broadcast();
   Completer<void>? startup;
   Completer<List<RadioStation>>? catalog;
   int catalogLoads = 0;
@@ -43,13 +46,22 @@ class FakeRadioRepository implements RadioRepository {
       url: 'https://example.test/two',
     ),
   ];
-  String? _currentStationId;
+  RadioPlayback _playback = (
+    station: null,
+    phase: RadioPlaybackPhase.idle,
+    icyTitle: null,
+  );
 
   @override
-  String? get currentStationId => _currentStationId;
+  RadioPlayback get playback => _playback;
 
   @override
-  Stream<String?> get currentStationStream => selected.stream;
+  Stream<RadioPlayback> get playbackStream => _states.stream;
+
+  void _emit(RadioStation? station, RadioPlaybackPhase phase) {
+    _playback = (station: station, phase: phase, icyTitle: null);
+    _states.add(_playback);
+  }
 
   @override
   Future<void> initialize() async => startup?.future;
@@ -73,19 +85,23 @@ class FakeRadioRepository implements RadioRepository {
 
   @override
   Future<void> playStation(RadioStation station) async {
-    await onPlay?.call(station);
-    _currentStationId = station.stationuuid;
-    selected.add(_currentStationId);
+    _emit(station, RadioPlaybackPhase.loading);
+    try {
+      await onPlay?.call(station);
+      _emit(station, RadioPlaybackPhase.playing);
+    } catch (_) {
+      _emit(station, RadioPlaybackPhase.failed);
+      rethrow;
+    }
   }
 
   @override
   Future<void> stopStation() async {
-    _currentStationId = null;
-    selected.add(null);
+    _emit(null, RadioPlaybackPhase.idle);
   }
 
   @override
-  void dispose() => unawaited(selected.close());
+  void dispose() => unawaited(_states.close());
 }
 
 class FavoritesBrowser extends Fake implements RadioBrowserService {
@@ -140,20 +156,7 @@ class FirstReadFailsStorage extends StorageService {
   }
 }
 
-class LateFailureRepository extends FakeRadioRepository
-    implements PlaybackErrors {
-  final failures = StreamController<PlaybackFailure>.broadcast();
-  @override
-  Stream<PlaybackFailure> get playbackFailureStream => failures.stream;
-  @override
-  void dispose() {
-    unawaited(failures.close());
-    super.dispose();
-  }
-}
-
-class SharedPlaybackRepository extends FakeRadioRepository
-    implements PlaybackUpdates {
+class SharedPlaybackRepository extends FakeRadioRepository {
   SharedPlaybackRepository(this.service);
 
   final AudioPlayerService service;
@@ -467,7 +470,9 @@ void main() {
     'late playback failure keeps the selected station available for retry',
     (tester) async {
       SharedPreferences.setMockInitialValues({});
-      final repository = LateFailureRepository();
+      final native = FakeAudioPlayer();
+      final service = AudioPlayerService(playerFactory: () => native);
+      final repository = SharedPlaybackRepository(service);
       final provider = RadioProvider(
         repository: repository,
         storage: StorageService(),
@@ -477,7 +482,7 @@ void main() {
       await tester.pump();
       await provider.playStation(repository.stations.first);
       await tester.pump();
-      repository.failures.add(const PlaybackFailure('one'));
+      native.errors.add(PlayerException(1, 'failed', null));
       await tester.pump();
       expect(provider.currentStation?.stationuuid, 'one');
       expect(provider.currentPlayingId, isNull);
@@ -671,7 +676,8 @@ void main() {
     expect(find.byTooltip('Пауза'), findsWidgets);
     await tester.tap(find.byTooltip('Закрыть'));
     await tester.pumpAndSettle();
-    expect(repository.currentStationId, 'one');
+    expect(repository.playback.station?.stationuuid, 'one');
+    expect(repository.playback.phase, RadioPlaybackPhase.playing);
   });
   testWidgets('Does not publish or attach listeners after disposal', (
     tester,
@@ -719,7 +725,7 @@ void main() {
       expect(find.text('Station Two'), findsOneWidget);
       await tester.tap(find.text('Station Two'));
       await tester.pumpAndSettle();
-      expect(repository.currentStationId, 'two');
+      expect(repository.playback.station?.stationuuid, 'two');
       expect(
         tester
             .widget<RadioStationTile>(find.byType(RadioStationTile).last)
@@ -801,7 +807,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(jazzTile);
       await tester.pumpAndSettle();
-      expect(repository.currentStationId, 'jazz');
+      expect(repository.playback.station?.stationuuid, 'jazz');
       await tester.tap(
         find.descendant(of: jazzTile, matching: find.byIcon(Icons.favorite)),
       );

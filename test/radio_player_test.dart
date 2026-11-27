@@ -253,7 +253,7 @@ void main() {
       'https://example.test/first',
       'https://example.test/second',
     ]);
-    expect(service.currentStationId, 'a');
+    expect(service.playback.station?.stationuuid, 'a');
     await service.pauseStation('a');
     expect(player.state.playing, isFalse);
     await service.resumeStation('a');
@@ -294,7 +294,7 @@ void main() {
       await player.loadStarted.future;
       await service.stop();
       expect(await play, isFalse);
-      expect(service.currentStationId, isNull);
+      expect(service.playback.station?.stationuuid, isNull);
       gate.complete();
       await Future<void>.delayed(Duration.zero);
       await service.dispose();
@@ -317,13 +317,13 @@ void main() {
     await failure;
 
     expect(service.playback, before);
-    expect(service.currentStationId, 'a');
+    expect(service.playback.station?.stationuuid, 'a');
     expect(player.state.playing, isTrue);
 
     await service.stop();
 
     expect(player.state.playing, isFalse);
-    expect(service.currentStationId, isNull);
+    expect(service.playback.station?.stationuuid, isNull);
     expect(service.playback, (
       station: null,
       phase: RadioPlaybackPhase.idle,
@@ -349,7 +349,7 @@ void main() {
     expect(service.playback.station?.stationuuid, 'b');
     expect(await next, isTrue);
     expect(whileStopping.station?.stationuuid, 'a');
-    expect(service.currentStationId, 'b');
+    expect(service.playback.station?.stationuuid, 'b');
   });
 
   test(
@@ -363,7 +363,7 @@ void main() {
       expect(await service.playStation('b', 'https://example.test/b'), isTrue);
       gate.complete();
       expect(await first, isFalse);
-      expect(service.currentStationId, 'b');
+      expect(service.playback.station?.stationuuid, 'b');
       await service.dispose();
     },
   );
@@ -392,9 +392,13 @@ void main() {
       final player = FakeAudioPlayer()
         ..failing.add('https://example.test/second');
       final service = AudioPlayerService(playerFactory: () => player);
-      final failure = service.playbackFailureStream.first;
-      final events = <String?>[];
-      final subscription = service.currentStationStream.listen(events.add);
+      final failed = service.playbackStream.firstWhere(
+        (state) => state.phase == RadioPlaybackPhase.failed,
+      );
+      final events = <RadioPlaybackPhase>[];
+      final subscription = service.playbackStream.listen(
+        (state) => events.add(state.phase),
+      );
       await service.playStation(
         'a',
         'https://example.test/first',
@@ -404,7 +408,7 @@ void main() {
         ],
       );
       player.errors.add(PlayerException(1, 'failed', null));
-      expect((await failure).stationId, 'a');
+      expect((await failed).station?.stationuuid, 'a');
       expect(player.loaded, [
         'https://example.test/first',
         'https://example.test/second',
@@ -412,7 +416,11 @@ void main() {
       player.failing.clear();
       await service.playStation('a', 'https://example.test/first');
       await Future<void>.delayed(Duration.zero);
-      expect(events, ['a', 'a']);
+      expect(
+        events.where((phase) => phase == RadioPlaybackPhase.failed),
+        hasLength(1),
+      );
+      expect(events.last, RadioPlaybackPhase.playing);
       await subscription.cancel();
       await service.dispose();
     },
@@ -521,7 +529,7 @@ void main() {
         'https://example.test/first',
         'https://example.test/second',
       ]);
-      expect(service.currentStationId, 'a');
+      expect(service.playback.station?.stationuuid, 'a');
       await service.dispose();
     },
   );

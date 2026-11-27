@@ -31,9 +31,6 @@ class RadioProvider extends ChangeNotifier {
   bool _catalogFromCache = false;
   bool _searchFromCache = false;
   bool _isSearching = false;
-  String? _currentPlayingId;
-  RadioStation? _currentStation;
-  bool _paused = false;
   bool _playbackBusy = false;
   String? _pendingPlaybackId;
   int _playbackRequest = 0;
@@ -41,17 +38,13 @@ class RadioProvider extends ChangeNotifier {
   String? _searchError;
   String? _favoritesError;
   ({String message, Future<void> Function() retry, String retryTooltip})?
-  _playbackFailure;
+  _commandFailure;
   TabType _currentTab = TabType.stations;
   String _searchQuery = '';
   int _searchRequest = 0;
   final TextEditingController _searchController = TextEditingController();
-  PlaybackUpdates? _playbackUpdates;
-  RadioPlaybackPhase _playbackPhase = RadioPlaybackPhase.idle;
-  String? _icyTitle;
-  StreamSubscription<RadioPlayback>? _playbackSubscription;
-  StreamSubscription? _currentStationSubscription;
-  StreamSubscription? _playbackFailureSubscription;
+  late RadioPlayback _playback;
+  late final StreamSubscription<RadioPlayback> _playbackSubscription;
   Timer? _searchDebounceTimer;
 
   List<RadioStation> get stations => List.unmodifiable(_stations);
@@ -61,20 +54,35 @@ class RadioProvider extends ChangeNotifier {
   bool get isLoading =>
       _currentTab == TabType.stations && _searchQuery.isEmpty && _isLoading;
   bool get isSearching => _isSearching;
-  String? get currentPlayingId => _paused ? null : _currentPlayingId;
-  RadioStation? get currentStation => _currentStation;
-  bool get isPaused => _paused;
+  String? get currentPlayingId => switch (_playback.phase) {
+    RadioPlaybackPhase.playing ||
+    RadioPlaybackPhase.buffering => currentStation?.stationuuid,
+    _ => null,
+  };
+  RadioStation? get currentStation => _playback.station;
+  bool get isPaused => _playback.phase == RadioPlaybackPhase.paused;
   bool get isBuffering =>
-      _playbackPhase == RadioPlaybackPhase.buffering ||
-      _playbackPhase == RadioPlaybackPhase.loading;
-  String? get icyTitle => _icyTitle;
+      _playback.phase == RadioPlaybackPhase.buffering ||
+      _playback.phase == RadioPlaybackPhase.loading;
+  String? get icyTitle => _playback.icyTitle;
   bool get playbackBusy => _playbackBusy || _pendingPlaybackId != null;
   String? get catalogError => _currentTab == TabType.favorites
       ? null
       : (_searchQuery.isEmpty ? _catalogError : _searchError);
   String? get favoritesError => _favoritesError;
   ({String message, Future<void> Function() retry, String retryTooltip})?
-  get playbackFailure => _playbackFailure;
+  get playbackFailure {
+    final station = currentStation;
+    return _commandFailure ??
+        (_playback.phase == RadioPlaybackPhase.failed && station != null
+            ? (
+                message: 'Не удалось воспроизвести станцию.',
+                retry: () => _startPlayback(station),
+                retryTooltip: 'Повторить воспроизведение',
+              )
+            : null);
+  }
+
   bool get hasFallbackStations =>
       _currentTab == TabType.stations &&
       _searchQuery.isEmpty &&
@@ -104,76 +112,17 @@ class RadioProvider extends ChangeNotifier {
 
   RadioProvider({required this._repository, required this._storage}) {
     _searchController.addListener(_onSearchChanged);
-    final repository = _repository;
-    if (repository is PlaybackUpdates) {
-      final updates = repository as PlaybackUpdates;
-      _playbackUpdates = updates;
-      _applyPlayback(updates.playback);
-      _playbackSubscription = updates.playbackStream.listen((state) {
-        if (state == updates.playback) _applyPlayback(state);
-      });
-    } else {
-      _attachLegacyPlayback();
-    }
-    unawaited(_initialize());
-  }
-
-  void _attachLegacyPlayback() {
-    _currentPlayingId = _repository.currentStationId;
-    _currentStationSubscription = _repository.currentStationStream.listen((
-      stationId,
-    ) {
-      if (_disposed || _currentPlayingId == stationId) return;
-      _currentPlayingId = stationId;
-      if (stationId == null && _pendingPlaybackId == null) {
-        _currentStation = null;
-        _paused = false;
+    _playback = _repository.playback;
+    _playbackSubscription = _repository.playbackStream.listen((state) {
+      if (_disposed || state != _repository.playback) return;
+      if (state.station != _playback.station ||
+          state.phase != _playback.phase) {
+        _commandFailure = null;
       }
+      _playback = state;
       _publish();
     });
-    final repository = _repository;
-    if (repository is PlaybackErrors) {
-      _playbackFailureSubscription = (repository as PlaybackErrors)
-          .playbackFailureStream
-          .listen((failure) {
-            final station = _currentStation;
-            if (!_disposed &&
-                station != null &&
-                station.stationuuid == failure.stationId) {
-              _currentPlayingId = null;
-              _playbackFailure = (
-                message: 'Не удалось воспроизвести станцию.',
-                retry: () => _startPlayback(station),
-                retryTooltip: 'Повторить воспроизведение',
-              );
-              _publish();
-            }
-          });
-    }
-  }
-
-  void _applyPlayback(RadioPlayback state) {
-    if (_disposed) return;
-    final station = state.station;
-    _playbackPhase = state.phase;
-    _currentStation = station;
-    _icyTitle = state.icyTitle;
-    _paused = state.phase == RadioPlaybackPhase.paused;
-    _currentPlayingId = switch (state.phase) {
-      RadioPlaybackPhase.playing ||
-      RadioPlaybackPhase.buffering ||
-      RadioPlaybackPhase.paused => station?.stationuuid,
-      _ => null,
-    };
-    _playbackFailure =
-        state.phase == RadioPlaybackPhase.failed && station != null
-        ? (
-            message: 'Не удалось воспроизвести станцию.',
-            retry: () => _startPlayback(station),
-            retryTooltip: 'Повторить воспроизведение',
-          )
-        : null;
-    _publish();
+    unawaited(_initialize());
   }
 
   Future<void> _initialize() async {
@@ -499,25 +448,19 @@ class RadioProvider extends ChangeNotifier {
   }
 
   Future<void> playStation(RadioStation station) {
-    if (_paused && _currentStation?.stationuuid == station.stationuuid) {
+    if (isPaused && currentStation?.stationuuid == station.stationuuid) {
       return togglePlayback();
     }
-    if ((_pendingPlaybackId ?? _currentPlayingId) == station.stationuuid) {
+    if ((_pendingPlaybackId ?? currentPlayingId) == station.stationuuid) {
       return stopCurrentStation();
     }
-    if (_currentStation?.stationuuid != station.stationuuid) {
-      _playbackFailure = null;
+    if (currentStation?.stationuuid != station.stationuuid) {
+      _commandFailure = null;
     }
     return _startPlayback(station);
   }
 
   Future<void> _startPlayback(RadioStation station) {
-    if (_playbackUpdates == null) {
-      _currentStation = station;
-      _currentPlayingId = null;
-      _paused = false;
-      _publish();
-    }
     return _runPlayback(
       station.stationuuid,
       () => _repository.playStation(station),
@@ -527,10 +470,10 @@ class RadioProvider extends ChangeNotifier {
   }
 
   Future<void> togglePlayback() async {
-    final station = _currentStation;
+    final station = currentStation;
     if (station == null || _playbackBusy || _pendingPlaybackId != null) return;
     final request = ++_playbackRequest;
-    final wasPaused = _paused;
+    final wasPaused = isPaused;
     _playbackBusy = true;
     _publish();
     try {
@@ -539,15 +482,10 @@ class RadioProvider extends ChangeNotifier {
       } else {
         await _repository.pauseStation(station.stationuuid);
       }
-      if (_playbackUpdates == null &&
-          request == _playbackRequest &&
-          _currentStation == station) {
-        _paused = !wasPaused;
-        _playbackFailure = null;
-      }
+      if (request == _playbackRequest) _commandFailure = null;
     } catch (_) {
       if (request == _playbackRequest) {
-        _playbackFailure = (
+        _commandFailure = (
           message: 'Не удалось изменить воспроизведение.',
           retry: togglePlayback,
           retryTooltip: 'Повторить воспроизведение',
@@ -581,13 +519,7 @@ class RadioProvider extends ChangeNotifier {
     _pendingPlaybackId = pendingId;
     try {
       await action();
-      if (_playbackUpdates == null && request == _playbackRequest) {
-        _playbackFailure = null;
-        if (pendingId == null) {
-          _currentStation = null;
-          _paused = false;
-        }
-      }
+      if (request == _playbackRequest) _commandFailure = null;
     } catch (error) {
       if (request == _playbackRequest) {
         developer.log(
@@ -595,7 +527,7 @@ class RadioProvider extends ChangeNotifier {
           name: 'radio.playback',
           error: error.runtimeType,
         );
-        _playbackFailure = (
+        _commandFailure = (
           message: message,
           retry: retry,
           retryTooltip: retryTooltip,
@@ -634,9 +566,7 @@ class RadioProvider extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _searchDebounceTimer?.cancel();
-    _playbackSubscription?.cancel();
-    _currentStationSubscription?.cancel();
-    _playbackFailureSubscription?.cancel();
+    _playbackSubscription.cancel();
     _searchController.dispose();
     _repository.dispose();
     super.dispose();

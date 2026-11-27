@@ -10,6 +10,7 @@ import 'package:radio_app/data/models/radio_station.dart';
 import 'package:radio_app/data/repositories/radio_repository.dart';
 import 'package:radio_app/data/storage.dart';
 import 'package:radio_app/data/radio_browser.dart';
+import 'package:radio_app/data/radio_player.dart';
 import 'package:radio_app/providers/radio_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -18,10 +19,16 @@ class CountryRepository extends Fake
   String code = 'RU';
   final requests = <String, Completer<List<RadioStation>>>{};
   final searchCountries = <String>[];
+  final _playbackChanges = StreamController<RadioPlayback>.broadcast();
+  RadioPlayback _playback = (
+    station: null,
+    phase: RadioPlaybackPhase.idle,
+    icyTitle: null,
+  );
   @override
-  String? get currentStationId => null;
+  RadioPlayback get playback => _playback;
   @override
-  Stream<String?> get currentStationStream => const Stream.empty();
+  Stream<RadioPlayback> get playbackStream => _playbackChanges.stream;
   @override
   Future<void> initialize() async {}
   @override
@@ -38,11 +45,19 @@ class CountryRepository extends Fake
   }
 
   @override
-  Future<void> playStation(RadioStation station) async {}
+  Future<void> playStation(RadioStation station) async {
+    _playback = (
+      station: station,
+      phase: RadioPlaybackPhase.playing,
+      icyTitle: null,
+    );
+    _playbackChanges.add(_playback);
+  }
+
   @override
   Future<RadioStation?> getStationById(String id) async => null;
   @override
-  void dispose() {}
+  void dispose() => unawaited(_playbackChanges.close());
 }
 
 class OfflineBrowser extends Fake implements RadioBrowserService {

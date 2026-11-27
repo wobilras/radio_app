@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import '../models/radio_station.dart';
 import '../models/radio_country.dart';
 import '../radio_browser.dart';
+import '../radio_audio_handler.dart';
 import '../radio_player.dart';
 import '../storage.dart';
 import '../github_playlist.dart';
@@ -22,8 +23,8 @@ abstract class RadioRepository {
   Future<void> pauseStation(String stationId);
   Future<void> resumeStation(String stationId);
   Future<void> refreshServers();
-  Stream<String?> get currentStationStream;
-  String? get currentStationId;
+  RadioPlayback get playback;
+  Stream<RadioPlayback> get playbackStream;
 }
 
 abstract class CancelableSearch {
@@ -50,31 +51,24 @@ abstract class StationCatalogResults {
   Future<StationResult> searchStationsResult(String query);
 }
 
-abstract class PlaybackUpdates {
-  RadioPlayback get playback;
-  Stream<RadioPlayback> get playbackStream;
-}
-
-abstract class PlaybackErrors {
-  Stream<PlaybackFailure> get playbackFailureStream;
-}
-
 class RadioRepositoryImpl
     implements
         RadioRepository,
         CancelableSearch,
         CountryCatalog,
         CacheStatus,
-        StationCatalogResults,
-        PlaybackUpdates,
-        PlaybackErrors {
+        StationCatalogResults {
   RadioRepositoryImpl({
     RadioBrowserService? browserService,
     AudioPlayerService? audioService,
     StorageService? storage,
     GithubPlaylist? playlistService,
   }) : _browserService = browserService ?? RadioBrowserService(),
-       _audioService = audioService ?? AudioPlayerService(),
+       _audioService =
+           audioService ??
+           AudioPlayerService(
+             configurePlatform: RadioAudioHandler.configurePlatform,
+           ),
        _storage = storage ?? StorageService(),
        _playlists = playlistService;
 
@@ -217,17 +211,6 @@ class RadioRepositoryImpl
   @override
   Future<RadioStation?> getStationById(String id) =>
       _browserService.getStationById(id);
-
-  @override
-  Stream<String?> get currentStationStream =>
-      _audioService.currentStationStream;
-
-  @override
-  Stream<PlaybackFailure> get playbackFailureStream =>
-      _audioService.playbackFailureStream;
-
-  @override
-  String? get currentStationId => _audioService.currentStationId;
 
   @override
   RadioPlayback get playback => _audioService.playback;
